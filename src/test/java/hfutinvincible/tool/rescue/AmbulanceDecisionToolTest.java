@@ -7,6 +7,7 @@ import hfutinvincible.tool.*;
 import hfutinvincible.tool.building.*;
 import hfutinvincible.tool.edge.AreaPassableTool;
 import hfutinvincible.tool.human.*;
+import hfutinvincible.tool.human.AgentTargetAreaTool.FireRescueClaim;
 import hfutinvincible.tool.partition.*;
 import org.junit.jupiter.api.Test;
 import rescuecore2.config.Config;
@@ -24,12 +25,13 @@ class AmbulanceDecisionToolTest {
         final StandardWorldModel model = new StandardWorldModel();
         final WorldInfo world = new WorldInfo(model);
         final Road here = area(new Road(id(1)), 0);
-        final AmbulanceTeam me = human(new AmbulanceTeam(id(100)), here);
+        final AmbulanceTeam me;
         final Map<EntityID, Integer> lives = new HashMap<>();
         final Set<EntityID> sector = new HashSet<>();
         final Map<EntityID, Double> costs = new HashMap<>();
         final Set<EntityID> blocked = new HashSet<>(), deferred = new HashSet<>();
         final Map<EntityID, Integer> calls = new HashMap<>();
+        final Map<EntityID, FireRescueClaim> rescueReports = new HashMap<>();
         long revision;
         int time = 20;
         final AgentInfo agent = new AgentInfo(new PlatoonAmbulance(null, "test", false, false, null, null) {
@@ -48,6 +50,11 @@ class AmbulanceDecisionToolTest {
         };
 
         Fixture() {
+            this(100);
+        }
+
+        Fixture(int ambulanceId) {
+            me = human(new AmbulanceTeam(id(ambulanceId)), here);
             world.setChanged(new ChangeSet());
             agent.setTime(time);
             planner.agentInfo = agent; planner.worldInfo = world;
@@ -90,7 +97,16 @@ class AmbulanceDecisionToolTest {
                     return record.isFull() ? record.getOccupiedNumOrWaitingNum() : 0;
                 }
             };
-            planner.agentTargetAreaTool = new AgentTargetAreaTool();
+            planner.agentTargetAreaTool = new AgentTargetAreaTool() {
+                @Override public FireRescueClaim getFireRescueClaim(EntityID firefighter, int currentTime) {
+                    return rescueReports.get(firefighter);
+                }
+                @Override public Set<EntityID> getFirefightersRescuing(EntityID area, EntityID victim, int currentTime) {
+                    return rescueReports.entrySet().stream()
+                            .filter(entry -> entry.getValue().area().equals(area) && entry.getValue().victim().equals(victim))
+                            .map(Map.Entry::getKey).collect(Collectors.toSet());
+                }
+            };
             planner.unavailableTargetTool = new UnavailableTargetTool();
             planner.areaPassableTool = new AreaPassableTool() {
                 @Override public long getRevision() { return revision; }
@@ -126,6 +142,11 @@ class AmbulanceDecisionToolTest {
             claim.setLastUpdateTime(time - age); planner.agentTargetAreaTool.recordMap.put(human.getID(), claim);
         }
         void next() { agent.setTime(++time); world.setChanged(new ChangeSet()); }
+        void observe(Human... humans) {
+            ChangeSet seen = new ChangeSet();
+            for (Human human : humans) seen.addChange(human, human.getPositionProperty());
+            world.setChanged(seen);
+        }
         void commit(Area target) {
             var route = planner.routeTo(target);
             CalcContext context = new CalcContext(); context.setResultTarget(target);
@@ -178,6 +199,62 @@ class AmbulanceDecisionToolTest {
         assertTrue(ranked.stream().anyMatch(pair -> pair.e0.equals(explore)));
     }
 
+    @Test void roadWithReportedPatientIsRankedAndEmptyRoadIsNotExplored() {
+        Fixture f = new Fixture();
+        f.refuge(2, 40000, false, 0);
+        f.building(3, 40000);
+        Road pickup = f.area(new Road(id(4)), 80000);
+        Road empty = f.area(new Road(id(5)), 20000);
+        f.sector.add(empty.getID());
+        Civilian patient = f.patient(201, pickup, 25);
+
+        var ranked = f.planner.candidates();
+        assertEquals(pickup, ranked.get(0).e0);
+        assertFalse(ranked.stream().anyMatch(pair -> pair.e0.equals(empty)));
+        patient.setPosition(empty.getID());
+        f.next();
+        ranked = f.planner.candidates();
+        assertEquals(empty, ranked.get(0).e0);
+        assertFalse(ranked.stream().anyMatch(pair -> pair.e0.equals(pickup)));
+    }
+
+    @Test void emptyVehiclesAtSameSiteChooseDifferentFeasiblePatients() {
+        Fixture first = new Fixture(90);
+        Fixture second = new Fixture(100);
+        for (Fixture f : List.of(first, second)) {
+            f.refuge(2, 40000, false, 0);
+            f.human(new AmbulanceTeam(id(f == first ? 100 : 90)), f.here);
+            f.patient(201, f.here, 16);
+            f.patient(202, f.here, 100);
+            f.patient(203, f.here, 4);
+        }
+
+        assertEquals(List.of(id(201)), first.planner.rankLoadCandidates(List.of(id(203), id(202), id(201))));
+        assertEquals(List.of(id(202)), second.planner.rankLoadCandidates(List.of(id(201), id(202), id(203))));
+        first.planner.deferFailedLoad(id(201));
+        assertTrue(first.planner.rankLoadCandidates(List.of(id(201), id(202))).isEmpty());
+        assertEquals(List.of(id(202)), second.planner.rankLoadCandidates(List.of(id(201), id(202))));
+
+        ((Civilian) second.model.getEntity(id(201))).setPosition(id(90));
+        assertEquals(List.of(id(202)), second.planner.rankLoadCandidates(List.of(id(201), id(202))));
+    }
+
+    @Test void earlierVehicleTakesCriticalPatientAndLaterVehicleMeetsTheDigger() {
+        Fixture f = new Fixture(90);
+        Building target = f.building(3, 120000);
+        f.refuge(2, 160000, false, 0);
+        AmbulanceTeam peer = f.human(new AmbulanceTeam(id(100)), target);
+        f.claim(peer, target, 0);
+        f.patient(201, target, 8);
+        assertFalse(f.planner.isAllowed(target));
+
+        Civilian buried = f.patient(202, target, 12);
+        buried.setBuriedness(5);
+        FireBrigade digger = f.human(new FireBrigade(id(300)), target);
+        f.claim(digger, target, 0);
+        assertTrue(f.planner.isAllowed(target));
+    }
+
     @Test void freshClaimsMatchDemandButExpiredDeadAndLoadedPeersDoNotCompete() {
         Fixture f = new Fixture(); f.refuge(2, 40000, false, 0); Building target = f.building(3, 80000);
         f.patient(201, target, 100);
@@ -197,6 +274,80 @@ class AmbulanceDecisionToolTest {
         FireBrigade fb = f.human(new FireBrigade(id(300)), target); f.claim(fb, target, 0);
         assertEquals(target, f.planner.candidates().get(0).e0);
         f.claim(fb, target, 6); assertTrue(f.planner.candidates().isEmpty());
+    }
+
+    @Test void onSiteWaitEndsAtOriginalDeadlineEvenWhenClaimIsRefreshed() {
+        Fixture f = new Fixture();
+        f.refuge(2, 40000, false, 0);
+        Civilian patient = f.patient(201, f.here, 100);
+        FireBrigade firefighter = f.human(new FireBrigade(id(300)), f.here);
+        patient.setBuriedness(2);
+        List<EntityID> buried = List.of(patient.getID());
+
+        f.observe(patient, firefighter);
+        f.claim(firefighter, f.here, 0);
+        assertTrue(f.planner.waitForDigging(f.here, buried));
+        f.next();
+        patient.setBuriedness(1);
+        f.observe(patient, firefighter);
+        f.claim(firefighter, f.here, 0);
+        assertTrue(f.planner.waitForDigging(f.here, buried));
+        f.next();
+        f.observe(patient, firefighter);
+        f.claim(firefighter, f.here, 0);
+        assertFalse(f.planner.waitForDigging(f.here, buried));
+
+        Building away = f.building(3, 50000);
+        f.me.setPosition(away.getID());
+        f.planner.afterCalc(new CalcContext());
+        f.next();
+        f.me.setPosition(f.here.getID());
+        f.observe(patient, firefighter);
+        f.claim(firefighter, f.here, 0);
+        assertTrue(f.planner.waitForDigging(f.here, buried));
+    }
+
+    @Test void onSiteWaitRequiresVisiblePatientFreshPresentDiggerAndFeasibleDelivery() {
+        Fixture f = new Fixture();
+        f.refuge(2, 40000, false, 0);
+        Building away = f.building(3, 40000);
+        Civilian patient = f.patient(201, f.here, 100);
+        FireBrigade firefighter = f.human(new FireBrigade(id(300)), away);
+        patient.setBuriedness(2);
+        List<EntityID> buried = List.of(patient.getID());
+
+        f.observe(patient, firefighter);
+        f.claim(firefighter, f.here, 0);
+        assertFalse(f.planner.waitForDigging(f.here, buried), "firefighter still en route");
+        firefighter.setPosition(f.here.getID());
+        f.claim(firefighter, f.here, 6);
+        assertFalse(f.planner.waitForDigging(f.here, buried), "expired claim");
+        f.claim(firefighter, f.here, 0);
+        f.observe(firefighter);
+        assertFalse(f.planner.waitForDigging(f.here, buried), "patient is not visible");
+        f.observe(patient, firefighter);
+        f.lives.put(patient.getID(), 6);
+        assertFalse(f.planner.waitForDigging(f.here, buried), "delivery would be too late");
+        f.lives.put(patient.getID(), 100);
+        assertTrue(f.planner.waitForDigging(f.here, buried));
+    }
+
+    @Test void ambulanceDoesNotWaitForTheWrongVictimWhenTheBuildingHasMultipleVictims() {
+        Fixture f = new Fixture();
+        f.refuge(2, 40000, false, 0);
+        Civilian first = f.patient(201, f.here, 100);
+        Civilian second = f.patient(202, f.here, 100);
+        first.setBuriedness(9);
+        second.setBuriedness(1);
+        List<EntityID> victims = List.of(first.getID(), second.getID());
+        FireBrigade firefighter = f.human(new FireBrigade(id(300)), f.here);
+        f.observe(first, second, firefighter);
+        f.claim(firefighter, f.here, 0);
+        assertFalse(f.planner.waitForDigging(f.here, victims), "area alone does not identify the work");
+        f.rescueReports.put(firefighter.getID(), new FireRescueClaim(f.here.getID(), first.getID(), f.time - 1));
+        assertFalse(f.planner.waitForDigging(f.here, victims), "first is still too deeply buried");
+        f.rescueReports.put(firefighter.getID(), new FireRescueClaim(f.here.getID(), second.getID(), f.time - 1));
+        assertTrue(f.planner.waitForDigging(f.here, victims), "specified second victim will soon be released");
     }
 
     @Test void cachedRoutesExpireFromOriginalSearchAndInvalidateOnPassabilityChange() {

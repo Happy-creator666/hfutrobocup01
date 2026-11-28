@@ -2,129 +2,107 @@ package hfutinvincible.mock;
 
 import adf.core.agent.communication.MessageManager;
 import adf.core.agent.communication.standard.bundle.StandardMessage;
+import adf.core.agent.communication.standard.bundle.information.MessageFireBrigade;
 import adf.core.agent.info.AgentInfo;
 import adf.core.agent.info.ScenarioInfo;
 import adf.core.agent.info.WorldInfo;
 import adf.core.component.communication.CommunicationMessage;
 import adf.core.component.communication.MessageCoordinator;
-import hfutinvincible.debug.TestLogger;
-import hfutinvincible.message.*;
-import org.apache.log4j.Logger;
-import rescuecore2.standard.entities.Civilian;
-import rescuecore2.standard.entities.Human;
+import hfutinvincible.message.BaseMessage;
+import hfutinvincible.message.HFUTMessageBundle;
+import hfutinvincible.message.MessagePriority;
+import rescuecore2.standard.entities.StandardEntityURN;
 
-import javax.annotation.Nonnull;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
-/**
- * 使用 {@link HFUTChannelSubscriber}，slot[] 中每个 Slot 都 Subscribe 了一个 Channel，
- * {@code HFUTMessageCoordinator} 要做的就是将待发送的消息分配到 slot[] 里的各个信道里. <br>
- * <p>
- * 好的 Message Coordinate 方案方案需要满足许多约束，如应能保证更重要的信息放到质量更高的信道，
- * 各信道塞入的消息数应尽可能是根据信道容量加权平均的. 我们使用 OptaPlanner 来完成这一规划问题. <br>
- * <p>
- * 同时，{@code MessageCoordinator} 还需要筛除所有 {@code StandardMessage}，只保留我们需要的
- * {@code HFUTMessage}.
- *
- * @author stardust
- */
 public class HFUTMessageCoordinator extends MessageCoordinator {
-
-    private Logger logger;
-
-    public HFUTMessageCoordinator() {
-    }
+    private static final int VOICE_ESCAPE = 0x41;
+    private int teamSize;
 
     @Override
     public void coordinate(AgentInfo agentInfo, WorldInfo worldInfo, ScenarioInfo scenarioInfo,
                            MessageManager messageManager, ArrayList<CommunicationMessage> sendMessageList,
                            List<List<CommunicationMessage>> channelSendMessageList) {
-        this.logger = TestLogger.getLogger("MessageCoordinator/HFUTMessageCoordinator/" + agentInfo.me());
+        // Centres do not run MessageManageTool, but still hear team messages.
+        HFUTMessageBundle.registerTeamMessages(messageManager);
+        if (sendMessageList.isEmpty()) return;
+        if (teamSize == 0) {
+            teamSize = Math.max(1, worldInfo.getEntitiesOfType(StandardEntityURN.AMBULANCE_TEAM,
+                    StandardEntityURN.FIRE_BRIGADE, StandardEntityURN.POLICE_FORCE,
+                    StandardEntityURN.AMBULANCE_CENTRE, StandardEntityURN.FIRE_STATION,
+                    StandardEntityURN.POLICE_OFFICE).size());
+        }
+        int[] channels = messageManager.getIsSubscribed() ? messageManager.getChannels() : new int[0];
+        int radioCount = Math.min(channels.length, scenarioInfo.getCommsChannelsMaxPlatoon());
+        int[] radioRemaining = new int[radioCount];
+        for (int i = 0; i < radioCount; i++) {
+            radioRemaining[i] = scenarioInfo.getCommsChannelBandwidth(channels[i]) / teamSize;
+        }
 
-        logger.info("Channel number: " + scenarioInfo.getCommsChannelsCount());
-
-        // 筛选出 BaseMessage，去掉 StandardMessage
-        List<BaseMessage> hfutMessageList = sendMessageList.stream()
-                .filter(m -> m instanceof BaseMessage)
-                .map(m -> (BaseMessage) m)
+        var messages = sendMessageList.stream().filter(HFUTMessageCoordinator::isTeamMessage)
+                .map(StandardMessage.class::cast)
                 .sorted(Comparator.comparingInt(MessagePriority::getPriority))
                 .toList();
-
-        logger.info(hfutMessageList);
-
-
-        int numSlots = channelSendMessageList.size();
-        int toSlot = 1;
-        int index = 0;
-        int[] myCapacityRemain = new int[numSlots];
-        for (int i = 0; i < numSlots; i++) {
-            myCapacityRemain[i] = estimateTheCapacityICanUse(i, scenarioInfo, worldInfo);
-        }
-        // TODO 方便调试，这里使用最简单的分类策略
-        // 声音信道, 将声音发送到声音信道上
-        hfutMessageList.stream()
-                .filter(m -> !m.isRadio())
-                .peek(m -> logger.info(m + " /// from voice"))
-                .forEach(m -> {
-                    channelSendMessageList.get(0).add(m);
-                    myCapacityRemain[0] -= m.getByteArraySizeCopy();
-                });
-
-        // 无线电信道
-        while (index != hfutMessageList.size()) {
-            if (toSlot >= numSlots) toSlot = 1;
-            BaseMessage message = hfutMessageList.get(index);
+        Set<String> radioKeys = new HashSet<>();
+        Set<String> voiceKeys = new HashSet<>();
+        int voiceRemaining = scenarioInfo.getVoiceMessagesSize();
+        for (StandardMessage message : messages) {
+            String key = message.getCheckKey();
             if (message.isRadio()) {
-                if (numSlots == 1) {
-                    ensureIsRadioFalse(message);
-                    channelSendMessageList.get(0).add(message);
-                } else {
-                    myCapacityRemain[toSlot] -= message.getByteArraySizeCopy();
-                    if (myCapacityRemain[toSlot] < 0) {
-                        if (myCapacityRemain[0] < 0)
-                            channelSendMessageList.get(toSlot).add(message);
-                        else {
-                            ensureIsRadioFalse(message);
-                            channelSendMessageList.get(0).add(message);
-                        }
-                    } else {
-                        channelSendMessageList.get(toSlot).add(message);
-                    }
-                    channelSendMessageList.get(toSlot).add(message);
+                if (radioKeys.contains(key)) continue;
+                int bytes = 1 + message.toByteArray().length;
+                boolean urgent = MessagePriority.getPriority(message) < 0;
+                int slot = chooseRadio(channels, radioRemaining, bytes, urgent, scenarioInfo, channelSendMessageList);
+                if (slot >= 0) {
+                    channelSendMessageList.get(channels[slot]).add(message);
+                    radioRemaining[slot] = Math.max(0, radioRemaining[slot] - bytes);
+                    radioKeys.add(key);
+                    continue;
                 }
-                toSlot++;
             }
-            index++;
-        }
-        logger.info("channelSendMessageList:" + channelSendMessageList);
-        logger.info("This is in the mock -----------------------------------");
-    }
-
-    private static void ensureIsRadioFalse(CommunicationMessage message) {
-        try {
-            Field isRadioField = CommunicationMessage.class.getDeclaredField("isRadio");
-            isRadioField.setAccessible(true);
-            isRadioField.set(message, false);
-        } catch (NoSuchFieldException | SecurityException | IllegalArgumentException | IllegalAccessException e) {
-            throw new RuntimeException(e);
+            if (!voiceKeys.contains(key) && voiceRemaining > 0) {
+                int bytes = voiceBytes(messageManager, message);
+                if (bytes <= voiceRemaining) {
+                    channelSendMessageList.get(0).add(message);
+                    voiceKeys.add(key);
+                    voiceRemaining -= bytes;
+                }
+            }
         }
     }
 
-    private int getChannelBandwidth(int channel, @Nonnull ScenarioInfo si) {
-        return si.getCommsChannelBandwidth(channel);
+    private static boolean isTeamMessage(CommunicationMessage message) {
+        return message instanceof BaseMessage || message instanceof MessageFireBrigade fire
+                && fire.getAction() == MessageFireBrigade.ACTION_RESCUE;
     }
 
-    private int estimateTheCapacityICanUse(int channel, @Nonnull ScenarioInfo si, @Nonnull WorldInfo wi) {
-        if (channel == 0)
-            return si.getVoiceMessagesSize();
-        // get agent count
-        long agentCount = wi.getAllEntities().stream()
-                .filter(Human.class::isInstance)
-                .filter(h -> !(h instanceof Civilian)).count() / 2;
-        int channelBandwidth = getChannelBandwidth(channel, si);
-        return (int) (channelBandwidth / agentCount);
+    private static int chooseRadio(int[] channels, int[] remaining, int bytes, boolean urgent,
+                                   ScenarioInfo scenarioInfo, List<List<CommunicationMessage>> queues) {
+        for (int i = 0; i < remaining.length; i++) {
+            if (bytes <= remaining[i]) return i;
+        }
+        if (urgent) {
+            // A low-bandwidth map can give each agent a share smaller than one complete packet.
+            for (int i = 0; i < remaining.length; i++) {
+                int channel = channels[i];
+                if (queues.get(channel).isEmpty() && bytes <= scenarioInfo.getCommsChannelBandwidth(channel)) return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int voiceBytes(MessageManager manager, StandardMessage message) {
+        byte[] payload = message.toByteArray();
+        int header = (manager.getMessageClassIndex(message) << 3) | (message.getTTL() & 7);
+        int bytes = payload.length + 2; // Class/TTL header and end-of-message marker.
+        if (header == VOICE_ESCAPE) bytes++;
+        for (byte value : payload) {
+            if (value == VOICE_ESCAPE) bytes++;
+        }
+        return bytes;
     }
 }

@@ -26,6 +26,7 @@ import rescuecore2.misc.Pair;
 import rescuecore2.standard.entities.*;
 import rescuecore2.worldmodel.ChangeSet;
 import rescuecore2.worldmodel.EntityID;
+import rescuecore2.worldmodel.EntityListener;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.util.*;
@@ -44,6 +45,18 @@ import hfutinvincible.tool.comm.MessageManageTool;
 public class AreaPassableTool implements LifeCycle {
     private long revision;
     public long getRevision() { return revision; }
+
+    private long areaCostRevision;
+    private final EntityListener areaCostListener = (entity, property, oldValue, newValue) -> {
+        int urn = property.getURN();
+        if (urn == StandardPropertyURN.BROKENNESS.getURNId()
+                || urn == StandardPropertyURN.X.getURNId() || urn == StandardPropertyURN.Y.getURNId()) {
+            areaCostRevision++;
+        }
+    };
+
+    /** Changes affecting edge-pair costs, including building properties reflected from messages. */
+    public long getCostRevision() { return getRevision() + areaCostRevision; }
 
 
     @Autowired
@@ -229,6 +242,7 @@ public class AreaPassableTool implements LifeCycle {
                 if (!ei.isPassable()) continue;
                 HFUTEdge eni = new HFUTEdge(ei);
                 hfutEdges.add(eni);
+                edgeGraph.addNode(eni);
                 for (int j = i + 1; j < edges.size(); j ++) {
                     Edge ej = edges.get(j);
                     if (!ej.isPassable()) continue;
@@ -241,6 +255,7 @@ public class AreaPassableTool implements LifeCycle {
                 }
             }
             hfutEdgeMap.put(here.getID(), hfutEdges);
+            if (hfutEdges.size() > 1) here.addEntityListener(areaCostListener);
         }
         this.numEdgeNode = edgeGraph.nodes().size();
     }

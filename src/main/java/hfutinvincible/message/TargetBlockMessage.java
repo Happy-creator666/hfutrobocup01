@@ -56,6 +56,6 @@ public class TargetBlockMessage extends BaseMessage {
     @Nonnull
     @Override
     public String getCheckKey() {
-        return "TBM" + getAgentId() + getFromAreaId() + getToAreaId();
+        return "TBM:" + getAgentId() + ":" + getFromAreaId() + ":" + getToAreaId();
     }
 }

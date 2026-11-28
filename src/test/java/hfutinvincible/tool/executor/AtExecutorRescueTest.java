@@ -31,6 +31,7 @@ class AtExecutorRescueTest {
         final Set<EntityID> humans = new HashSet<>();
         final List<Tuple2<Area, Double>> targets = new ArrayList<>();
         final Map<EntityID, AmbulanceDecisionTool.RouteStatus> statuses = new HashMap<>();
+        boolean waitApproved;
         Fixture() {
             for (Area area : List.of(road, refuge)) {
                 area.setX(area.getID().getValue() * 40000); area.setY(0);
@@ -63,7 +64,7 @@ class AtExecutorRescueTest {
                 @Override public InfoSource getInfoSource(EntityID id) { return InfoSource.WITNESS; }
             };
             executor.buriednessTool = new BuriednessTool() {
-                @Override public Integer getBuriedness(EntityID id) { return 0; }
+                @Override public Integer getBuriedness(EntityID id) { return patient.getBuriedness(); }
             };
             executor.decisionTool = new AmbulanceDecisionTool() {
                 @Override public List<EntityID> rankLoadCandidates(Collection<EntityID> ids) {
@@ -74,6 +75,9 @@ class AtExecutorRescueTest {
                     return new Route(statuses.getOrDefault(target.getID(), FOUND), List.of(me.getPosition(), target.getID()), 1);
                 }
                 @Override public boolean exhausted() { return true; }
+                @Override public boolean waitForDigging(Area here, Collection<EntityID> ids) {
+                    return waitApproved && ids.contains(patient.getID());
+                }
             };
             executor.pathUtilTool = new PathUtilTool() {
                 @Override public EntityID getFirstImpassableAreaIdOfAreaIdPath(int x, int y, List<EntityID> path) { return null; }
@@ -92,6 +96,22 @@ class AtExecutorRescueTest {
         assertEquals(f.patient.getID(), assertInstanceOf(ActionLoad.class, context.getResultAction()).getTarget());
         assertTrue(f.humans.contains(f.me.getID()));
         assertEquals(f.road.getID(), f.patient.getPosition());
+    }
+
+    @Test void waitsAtPickupSiteAndLoadsAsSoonAsExcavationIsObserved() {
+        Fixture f = new Fixture();
+        f.waitApproved = true;
+        f.patient.setBuriedness(2);
+        CalcContext waiting = new CalcContext();
+        f.executor.calc(waiting);
+        assertInstanceOf(ActionRest.class, waiting.getResultAction());
+        assertEquals(f.road, waiting.getTarget());
+
+        f.executor.agentInfo.setTime(22);
+        f.patient.setBuriedness(0);
+        CalcContext loading = new CalcContext();
+        f.executor.calc(loading);
+        assertEquals(f.patient.getID(), assertInstanceOf(ActionLoad.class, loading.getResultAction()).getTarget());
     }
 
     @Test void unconfirmedUnloadIsRetriedWithoutInventingSuccessfulPosition() {

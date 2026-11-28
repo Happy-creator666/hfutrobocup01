@@ -1,7 +1,7 @@
 package hfutinvincible.tool.executor;
 
 import adf.core.agent.action.Action;
-import adf.core.agent.action.ambulance.ActionRescue;
+import adf.core.agent.action.fire.ActionRescue;
 import adf.core.agent.action.common.ActionMove;
 import adf.core.agent.action.common.ActionRest;
 import adf.core.agent.develop.DevelopData;
@@ -20,6 +20,7 @@ import hfutinvincible.debug.DebugData;
 import hfutinvincible.debug.Debugger;
 import hfutinvincible.debug.Painter;
 import hfutinvincible.debug.paintable.Paintable;
+import hfutinvincible.message.FireReinforcementMessage;
 import hfutinvincible.tool.*;
 import hfutinvincible.tool.comm.MessageManageTool;
 import hfutinvincible.tool.edge.AreaPassableTool;
@@ -27,10 +28,12 @@ import hfutinvincible.tool.human.*;
 import hfutinvincible.tool.mediator.FbMediator;
 import hfutinvincible.tool.misc.HFUTGeometryTool;
 import hfutinvincible.tool.misc.OptionsTool;
-import hfutinvincible.tool.path.Path;
 import hfutinvincible.tool.path.PathUtilTool;
 import hfutinvincible.tool.path.SearchPathTool;
+import hfutinvincible.tool.rescue.FireRescueDecisionTool.Candidate;
+import hfutinvincible.tool.rescue.FireRescueDecisionTool.Priority;
 import hfutinvincible.tool.targetprovider.FbTargetProvider;
+import hfutinvincible.tool.targetprovider.FbTargetProvider.ScoredTarget;
 import org.apache.log4j.Logger;
 import org.locationtech.jts.geom.*;
 import rescuecore2.misc.geometry.Line2D;
@@ -42,7 +45,6 @@ import javax.annotation.Nonnull;
 import java.awt.*;
 import java.util.*;
 import java.util.List;
-import java.util.stream.Collectors;
 
 @HfutTool
 @AgentType({FireBrigade.class})
@@ -90,10 +92,20 @@ public class FbExecutor implements LifeCycle {
     AgentRestTool agentRestTool;
     @Autowired
     AreaPassableTool areaPassableTool;
+    @Autowired
+    FireSuppressionTool fireSuppressionTool;
 
     private static final GeometryFactory GF = new GeometryFactory();
     //Params
     private Params params = new Params(getClass().getSimpleName());
+    private FireRoutePlanner routePlanner;
+
+    private FireRoutePlanner routes() {
+        if (routePlanner == null) {
+            routePlanner = new FireRoutePlanner(agentInfo, scenarioInfo, areaPassableTool, searchPathTool, System::nanoTime);
+        }
+        return routePlanner;
+    }
 
     @Override
     public void resume(PrecomputeData precomputeData) {
@@ -118,125 +130,42 @@ public class FbExecutor implements LifeCycle {
         final Area mePosArea = humanPositionTool.getMyPositionArea();
         final Set<EntityID> changedEntities = worldInfo.getChanged().getChangedEntities();
 
-        final List<EntityID> rescuableBuriedHuman = new ArrayList<>();
-        for(Human human : worldInfo.getBuriedHumans(mePosArea.getID())){
-            EntityID humanId = human.getID();
-            Integer timeToDead = timeToDeadTool.getTimeToDeadNowEstimate(humanId);
-            if (timeToDead == null) { // IMPOSSIBLE BRANCH
-                logger.error("IMPOSSIBLE! I should always know the timeToDead of human in the same area as me.");
-                continue;
-            }
-            if (timeToDead < params.getDouble("ignoreTimeToDead")) {
-                logger.info("human " + humanId + " is almost died. ignore.");
-                continue;
-            }
-            Integer buriedness = buriednessTool.getBuriedness(humanId);
-            if (buriedness == null) { // IMPOSSIBLE BRANCH
-                logger.error("IMPOSSIBLE! I should always know the buriedness of human in the same area as me.");
-                continue;
-            }
-            if (buriedness == 0) { // 没被埋
-                continue;
-            }
-            logger.info("human " + humanId + " is rescuable");
-            rescuableBuriedHuman.add(humanId);
-        }
-
-        if (!rescuableBuriedHuman.isEmpty()) {
-            int otherFbsSelectHereCount = agentTargetAreaTool.getAgentIdsSelectedHere(mePosArea.getID())
-                    .stream()
-                    .filter(id -> !id.equals(agentInfo.getID())) // 除了我自己
-                    .filter(id -> worldInfo.getEntity(id) instanceof FireBrigade)
-                    .collect(Collectors.toSet()).size();
-            Integer buriedness;
-            // 循环，直到找到一个目标
-            for(EntityID humanToRescue : rescuableBuriedHuman){
-                buriedness = buriednessTool.getBuriedness(humanToRescue);
-                if(buriedness<=20)
-                {
-                    if(otherFbsSelectHereCount <= buriedness){
-                        Action resultAction = new ActionRescue(humanToRescue); // 则 Rescue
-                        context.setResultAction(resultAction);
-                        otherFbsSelectHereCount -= buriedness;
-                        logger.info("Rescuing " +  humanToRescue + ", buriedness=" + buriednessTool.getBuriedness(humanToRescue));
-                        return;
-                    } else {
-                        if(otherFbsSelectHereCount <= 0)
-                            break;
-                        // === 避免集体同时放弃 ===
-                        double stayProbability = params.getDouble("stayProbability"); // 30% 的概率继续留在目标
-                        if (Math.random() < stayProbability) {
-                            Action resultAction = new ActionRescue(humanToRescue); // 则 Rescue
-                            context.setResultAction(resultAction);
-                            otherFbsSelectHereCount -= buriedness;
-                            logger.info("Rescuing " +  humanToRescue + ", buriedness=" + buriednessTool.getBuriedness(humanToRescue));
-                            return;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                else {
-                    if(otherFbsSelectHereCount > 20) {
-                        // === 避免集体同时放弃 ===
-                        double stayProbability = params.getDouble("stayProbability"); // 30% 的概率继续留在目标
-                        if (Math.random() < stayProbability) {
-                            Action resultAction = new ActionRescue(humanToRescue); // 则 Rescue
-                            context.setResultAction(resultAction);
-                            otherFbsSelectHereCount -= buriedness;
-                            logger.info("Rescuing " +  humanToRescue + ", buriedness=" + buriednessTool.getBuriedness(humanToRescue));
-                            return;
-                        } else {
-                            logger.info("otherFbsSelectHereCount > 20, I don't select");
-                            break;
-                        }
-                    }
-                    else {
-                        Action resultAction = new ActionRescue(humanToRescue); // 则 Rescue
-                        context.setResultAction(resultAction);
-                        otherFbsSelectHereCount -= buriedness;
-                        logger.info("Rescuing " +  humanToRescue + ", buriedness=" + buriednessTool.getBuriedness(humanToRescue));
-                        return;
-                    }
-                }
-            }
-        } else {
-            if (mePosArea instanceof Building) // 没有被埋的人的建筑，以后也不用选做目标了
-                unavailableTargetTool.setUnavailableAndWait(
-                        mePosArea.getID(),
-                        UnavailableType.noBuried,
-                        Integer.MAX_VALUE,
-                        true);
+        var rescueDecision = fbMediator.rescueDecision();
+        rescueDecision.receiveReinforcements(messageTool.getReceivedMessages(FireReinforcementMessage.class));
+        List<Human> knownBuried = rescueDecision.knownBuried(mePosArea);
+        // Only dig a person whose presence was confirmed by this turn's observation.
+        List<Human> observedBuried = knownBuried.stream()
+                .filter(human -> changedEntities.contains(human.getID())).toList();
+        var request = rescueDecision.helpRequest(mePosArea);
+        if (request != null && respondToReinforcement(request, mePosArea, observedBuried, changedEntities, context)) return;
+        List<Candidate> onsite = rescueDecision.rank(mePosArea, 0, observedBuried);
+        if (rescueHere(mePosArea, onsite, Priority.FEASIBLE, context)) return;
+        if (mePosArea instanceof Building && knownBuried.isEmpty()) {
+            unavailableTargetTool.setUnavailableAndWait(mePosArea.getID(), UnavailableType.noBuried,
+                    Math.max(1, params.getInt("waitForNoBuried", 10)), true);
         }
         Debugger.withDebugData(agentInfo,debugData -> {
             debugData.calcTargetOrNot = false;
         });
 
 
-        var sortedTargetsAndScores = targetProvider.getSortedCandidatesAndScores();
+        List<ScoredTarget> targets = targetProvider.getSortedTargets();
         Debugger.withDebugData(agentInfo, debugData -> {
-            debugData.sortedTargetsAndScores = sortedTargetsAndScores;
+            debugData.sortedTargetsAndScores = targets.stream().map(ScoredTarget::displayScore).toList();
             debugData.calcTargetOrNot = true;
         });
-        //按照得分排序进行显示操作
-        for (var t : sortedTargetsAndScores) {
-            Area target = t.e0;
-            double score = t.e1;
-            context.clear();
-            if (!fbMediator.isAllowed(target)) { // 竞争失败
-                logger.info("Someone better suited to this target" + target + " than me. give up.");
-                continue;
-            }
-            context.setResultTarget(target);
-            context.setResultScore(score);
-            getAction(mePosArea, target, context, changedEntities);
-            if (context.getResultAction() != null) {
-                break;
-            } else {
-                logger.info("Cannot extract an action to do target " + target);
-            }
+        if (moveToRescue(mePosArea, targets, Priority.FEASIBLE, changedEntities, context)
+                || rescueHere(mePosArea, onsite, Priority.UNCONFIRMED, context)
+                || moveToRescue(mePosArea, targets, Priority.UNCONFIRMED, changedEntities, context)) return;
+        if (fireSuppressionTool.trySuppress(mePosArea, changedEntities, context,
+                road -> getAction(mePosArea, road, context, changedEntities))) return;
+        if (rescueHere(mePosArea, onsite, Priority.LATE, context)
+                || moveToRescue(mePosArea, targets, Priority.LATE, changedEntities, context)) return;
+        for (ScoredTarget target : targets) {
+            if (!target.victims().isEmpty() || !fbMediator.mayExplore(target.building(), target.arrival())) continue;
+            if (moveToTarget(mePosArea, target, changedEntities, context)) return;
         }
-
+        context.clear();
         // TODO 连续三个周期都在原地休息则尝试寻找一个其他的目标
         EntityID myPosAreaId = humanPositionTool.getMyPositionAreaId();
         Area myPosArea = (Area) worldInfo.getEntity(myPosAreaId);
@@ -316,29 +245,73 @@ public class FbExecutor implements LifeCycle {
         }
     }
 
+    private boolean rescueHere(Area site, List<Candidate> onsite, Priority priority, CalcContext context) {
+        for (Candidate victim : onsite) {
+            if (victim.priority() != priority || !fbMediator.isAllowed(site, victim)) continue;
+            context.setResultTarget(site);
+            context.setResultAction(new ActionRescue(victim.id()));
+            var reinforcement = fbMediator.rescueDecision().requestReinforcement(site, victim);
+            if (reinforcement != null) messageTool.addMessage(reinforcement);
+            logger.info("Rescuing " + victim.id() + ", buriedness=" + victim.buriedness());
+            return true;
+        }
+        return false;
+    }
+
+    private boolean moveToRescue(Area here, List<ScoredTarget> targets, Priority priority,
+                                 Set<EntityID> changedEntities, CalcContext context) {
+        for (ScoredTarget target : targets) {
+            if (target.victims().isEmpty() || target.victims().get(0).priority() != priority) continue;
+            if (moveToTarget(here, target, changedEntities, context)) return true;
+        }
+        return false;
+    }
+
+    private boolean moveToTarget(Area here, ScoredTarget target, Set<EntityID> changedEntities, CalcContext context) {
+        if (!routes().canTry(here, target.building())) return false;
+        getAction(here, target.building(), context, changedEntities);
+        if (context.getResultAction() == null) return false;
+        context.setResultTarget(target.building());
+        context.setResultScore(target.score());
+        return true;
+    }
+
+    private boolean respondToReinforcement(FireReinforcementMessage request, Area here,
+                                           List<Human> observedBuried, Set<EntityID> changedEntities,
+                                           CalcContext context) {
+        Area site = (Area) worldInfo.getEntity(request.area());
+        if (here.equals(site)) {
+            if (observedBuried.stream().noneMatch(human -> human.getID().equals(request.victim()))) return false;
+            context.setResultAction(new ActionRescue(request.victim()));
+        } else {
+            if (unavailableTargetTool.isUnavailable(site.getID(), UnavailableType.block)
+                    || !routes().canTry(here, site)) return false;
+            getAction(here, site, context, changedEntities);
+            if (context.getResultAction() == null) return false;
+        }
+        context.setResultTarget(site);
+        messageTool.addMessage(request.accept());
+        return true;
+    }
+
     @Override
     public void afterCalc(CalcContext context) {
-        Action resultAction = context.getResultAction();
-        Area targetArea = context.getTarget();
+        if (routePlanner != null) routePlanner.keepOnlySelectedPath(context.getTargetPath());
+        if (!scenarioInfo.isDebugMode()) return;
+        drawTargetPath(context, Debugger.getPainterOfAgent(agentInfo));
+    }
+
+    void drawTargetPath(CalcContext context, Painter<?> painter) {
         List<EntityID> targetPath = context.getTargetPath();
-//        //SearchPathTool Debug
-        Painter<?> searchPathpainter = Debugger.getPainterOfAgent(agentInfo);
-        if (searchPathpainter != null){
-            Area target = context.getTarget();
-            if (target != null){
-                Path path = searchPathTool.setFromAndTo(agentInfo.getPositionArea(),target)
-                        .calc()
-                        .getAreaPath();
-                if (path != null){
-                    for (Area area:path.getRoadList()) {
-                        searchPathpainter.addPaintables("FbSearchPathDebug",false,
-                                Paintable.shape(area.getShape(),Paintable.addAlpha(Color.ORANGE,40),true));
-                    }
-                }
+        if (painter == null || painter == Painter.EMPTY || targetPath == null) return;
+        for (EntityID areaId : targetPath) {
+            if (worldInfo.getEntity(areaId) instanceof Area area) {
+                painter.addPaintables("FbSearchPathDebug", false,
+                        Paintable.shape(area.getShape(), Paintable.addAlpha(Color.ORANGE, 40), true));
             }
         }
     }
-    private void getAction(
+    void getAction(
             @Nonnull Area mePosArea,
             @Nonnull Area target,
             @Nonnull CalcContext context,
@@ -347,47 +320,34 @@ public class FbExecutor implements LifeCycle {
         // 已经到了 targetArea
         if (mePosArea.equals(target)) {
             logger.info("Already reach " + target + ", and no rescue action is extracted. change another target!");
-            unavailableTargetTool.setUnavailableAndWait( // 永远放弃此目标
-                    target.getID(),
-                    UnavailableType.noBuried,
-                    Integer.MAX_VALUE,
-                    true);
             return;
         }
         // 否则向 targetArea 移动
-        Path resultPath = searchPathTool
-                .setFromAndTo(mePosArea, target)
-                .calc()
-                .getAreaPath();
-        if (resultPath == null) {
+        FireRoutePlanner.Route route = routes().plan(mePosArea, target);
+        if (route.status() == FireRoutePlanner.Status.DEFERRED) return;
+        if (route.status() == FireRoutePlanner.Status.UNREACHABLE) {
             logger.info("Cannot find a path to " + target + ", change another target!!");
             if (target instanceof Building)
-                unavailableTargetTool.setUnavailableAndWait(
-                        target.getID(),
-                        UnavailableType.block,
-                        Integer.MAX_VALUE,
-                        true);
+                unavailableTargetTool.waitForFireTargetAccess(target.getID(), null,
+                        Math.max(1, params.getInt("waitForBlock", 10)));
             return;
         }
-        List<EntityID> resultIdPath = resultPath.getIDList();
+        List<EntityID> resultIdPath = route.path();
 
         // 通行性检测：找到路径上第一个堵住的 area，如果在我的视野内，说明肯定走不过去
         // 此时更新 blockedTargets 以通知 pf 来救，并返回 null 要求换一个目标
         EntityID firstImpassableAreaId = pathUtilTool.getFirstImpassableAreaIdOfAreaIdPath(
                 (int) agentInfo.getX(), (int) agentInfo.getY(), resultIdPath);
         if (firstImpassableAreaId != null && changedEntities.contains(firstImpassableAreaId)) {
-            logger.info("use fix position to try again");
-            unavailableTargetTool.setUnavailableAndWait(
-                    target.getID(),
-                    UnavailableType.block,
-                    params.getInt("waitForBlock"),
-                    true);
+            unavailableTargetTool.waitForFireTargetAccess(target.getID(), firstImpassableAreaId,
+                    Math.max(1, params.getInt("waitForBlock", 10)));
             logger.info("Cannot move to " + target + ", change another target!!");
             return;
         }
         logger.info("I can move to " + target);
-        context.setResultAction(new ActionMove(resultPath.getIDList()));
+        context.setResultAction(new ActionMove(resultIdPath));
         context.setTargetPath(resultIdPath);
+        routes().retain(route);
     }
 
 }

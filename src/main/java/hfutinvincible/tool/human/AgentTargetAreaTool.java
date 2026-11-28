@@ -1,6 +1,7 @@
 package hfutinvincible.tool.human;
 
 import adf.core.agent.communication.MessageManager;
+import adf.core.agent.communication.standard.bundle.information.MessageFireBrigade;
 import adf.core.agent.develop.DevelopData;
 import adf.core.agent.info.AgentInfo;
 import adf.core.agent.info.ScenarioInfo;
@@ -28,6 +29,10 @@ import java.util.stream.Collectors;
 @HfutTool
 @AgentType({AmbulanceTeam.class, PoliceForce.class, FireBrigade.class})
 public class AgentTargetAreaTool implements LifeCycle {
+    private static final int FIRE_RESCUE_REPORT_LIFETIME = 2;
+
+    public record FireRescueClaim(EntityID area, EntityID victim, int reportedAt) {}
+
     @Autowired
     Logger logger;
 
@@ -43,6 +48,7 @@ public class AgentTargetAreaTool implements LifeCycle {
     DevelopData developData;
 
     public Map<EntityID, AgentTargetAreaRecord> recordMap;
+    private final Map<EntityID, FireRescueClaim> fireRescueClaims = new HashMap<>();
 
     /** 记录每个 area 被哪些 agent 选中，考虑 PF, AT 和 FB */
     private final Map<EntityID, Set<EntityID>> agentSelectMap;
@@ -83,6 +89,10 @@ public class AgentTargetAreaTool implements LifeCycle {
                     updateTargetArea(message.getAgentId(), message.getTargetAreaId(), time - 1, infoSource);
                 });
 
+        fireRescueClaims.values().removeIf(claim -> time - claim.reportedAt() > FIRE_RESCUE_REPORT_LIFETIME);
+        messageTool.getReceivedMessages(MessageFireBrigade.class).stream()
+                .forEach(message -> updateFireRescueClaim(message, time - 1));
+
         // 更新 agentSelectMap
         this.agentSelectMap.clear();
         worldInfo.getEntityIDsOfType(StandardEntityURN.POLICE_FORCE,
@@ -98,6 +108,43 @@ public class AgentTargetAreaTool implements LifeCycle {
                     });
 
                 });
+    }
+
+    private void updateFireRescueClaim(MessageFireBrigade message, int reportedAt) {
+        EntityID id = message.getAgentID();
+        if (!(worldInfo.getEntity(id) instanceof FireBrigade)) return;
+        EntityID area = message.getPosition();
+        EntityID victim = message.getTargetID();
+        if (message.getAction() == MessageFireBrigade.ACTION_RESCUE
+                && area != null && worldInfo.getEntity(area) instanceof Area
+                && victim != null && worldInfo.getEntity(victim) instanceof Human
+                && (!message.isHPDefined() || message.getHP() > 0)
+                && (!message.isBuriednessDefined() || message.getBuriedness() == 0)) {
+            fireRescueClaims.put(id, new FireRescueClaim(area, victim, reportedAt));
+        } else {
+            fireRescueClaims.remove(id);
+        }
+    }
+
+    @Nullable
+    public FireRescueClaim getFireRescueClaim(EntityID firefighter, int currentTime) {
+        FireRescueClaim claim = fireRescueClaims.get(firefighter);
+        if (claim == null || currentTime < claim.reportedAt()
+                || currentTime - claim.reportedAt() > FIRE_RESCUE_REPORT_LIFETIME) return null;
+        AgentTargetAreaRecord area = recordMap.get(firefighter);
+        if (area != null && area.getLastUpdateTime() > claim.reportedAt()
+                && !claim.area().equals(area.getTargetAreaId())) return null;
+        return claim;
+    }
+
+    public Set<EntityID> getFirefightersRescuing(EntityID area, EntityID victim, int currentTime) {
+        Set<EntityID> firefighters = new HashSet<>();
+        for (EntityID firefighter : fireRescueClaims.keySet()) {
+            FireRescueClaim claim = getFireRescueClaim(firefighter, currentTime);
+            if (claim != null && claim.area().equals(area) && claim.victim().equals(victim))
+                firefighters.add(firefighter);
+        }
+        return firefighters;
     }
 
     @Override

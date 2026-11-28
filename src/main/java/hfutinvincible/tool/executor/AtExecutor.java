@@ -150,11 +150,6 @@ public class AtExecutor implements LifeCycle {
             List<EntityID> timeToDeadNotSureHumanIds = new ArrayList<>(); // 所有timeToDead 不确定的人
             List<EntityID> rescuableHumanIds = new ArrayList<>(); // 所有可以救的人
             for (EntityID humanId : otherHumanIdsOnMyArea) {
-                // 如果上次也在装这个人，则说明没装成功，放弃 TODO 冗余检测，如果逻辑没问题，不会出现这个错误
-                if (prevAction instanceof ActionLoad al && Objects.equals(al.getTarget(), humanId)) {
-                    decisionTool.deferFailedLoad(humanId);
-                    continue;
-                }
                 // at 只能 load civilian
                 if(!(worldInfo.getEntity(humanId) instanceof Civilian))
                     continue;
@@ -162,8 +157,7 @@ public class AtExecutor implements LifeCycle {
                 if (civilian.isHPDefined() && civilian.getHP() <= 0) continue;
                 // 这个人被装在其他 at 上
                 EntityID humanPosId = humanPositionTool.getPosition(humanId);
-                if (humanPosId == null || worldInfo.getEntity(humanPosId) instanceof AmbulanceTeam)
-                    continue;
+                if (!mePosAreaId.equals(humanPosId)) continue;
                 Integer buriedness = buriednessTool.getBuriedness(humanId);
                 if (buriedness == null) { // IMPOSSIBLE BRANCH
                     logger.error("IMPOSSIBLE! I should always know the buriedness of human in the same area as me.");
@@ -192,6 +186,9 @@ public class AtExecutor implements LifeCycle {
                     continue;
                 }
                 logger.info("timeToDead: " + humanId + "->" + timeToDead + "(KERNEL_TIMESTEPS: " + OptionsTool.KERNEL_TIMESTEPS + ")");
+                if (prevAction instanceof ActionLoad al && Objects.equals(al.getTarget(), humanId)) {
+                    decisionTool.deferFailedLoad(humanId);
+                }
                 rescuableHumanIds.add(humanId);
             }
             boolean hasRescuableHuman = !rescuableHumanIds.isEmpty();
@@ -206,6 +203,11 @@ public class AtExecutor implements LifeCycle {
             }
             // 有被埋的人
             if (hasBuriedHuman) {
+                if (decisionTool.waitForDigging(mePosArea, buriedHumanIds)) {
+                    context.setResultTarget(mePosArea);
+                    context.setResultAction(new ActionRest());
+                    return;
+                }
                 int minBuriedness = buriedHumanIds.stream()
                         .mapToInt(humanId -> {
                             Integer x = buriednessTool.getBuriedness(humanId);

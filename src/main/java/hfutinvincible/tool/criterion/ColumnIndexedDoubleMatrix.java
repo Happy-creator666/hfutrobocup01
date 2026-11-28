@@ -6,38 +6,39 @@ import org.jblas.DoubleMatrix;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
 public class ColumnIndexedDoubleMatrix {
 
-    private int nextFreeColumn = 0;
+    private final int numRows;
     private final BiMap<String, Integer> columnIndexMap;
-    private DoubleMatrix values;
+    private final List<DoubleMatrix> columns = new ArrayList<>();
 
     public ColumnIndexedDoubleMatrix(int numRows) {
+        this.numRows = numRows;
         this.columnIndexMap = HashBiMap.create();
-        this.values = DoubleMatrix.zeros(numRows, 0);
     }
 
     public <T> ColumnIndexedDoubleMatrix addColumn(
             @Nonnull T columnObj,
             @Nonnull DoubleMatrix columnVector
     ) {
-        assert columnVector.columns == 1 && columnVector.rows == getRowNum();
-        this.columnIndexMap.put(columnObj.toString(), nextFreeColumn);
-        this.values = DoubleMatrix.concatHorizontally(this.values, columnVector);
-        nextFreeColumn += 1;
+        requireColumnShape(columnVector);
+        columnIndexMap.put(columnObj.toString(), columns.size());
+        columns.add(columnVector.dup());
         return this;
     }
 
     public int getColumnNum() {
-        return this.values.columns;
+        return columns.size();
     }
 
     public int getRowNum() {
-        return this.values.rows;
+        return numRows;
     }
 
     public Set<String> getColumnNames() {
@@ -73,22 +74,22 @@ public class ColumnIndexedDoubleMatrix {
         Integer columnIndex = columnIndexMap.get(columnObj.toString());
         if (columnIndex == null)
             throw new IllegalArgumentException("invalid column name " + columnObj);
-        return values.get(rowIndex, columnIndex);
+        return get(rowIndex, columnIndex.intValue());
     }
 
     public double get(int rowIndex, int columnIndex) {
-        return values.get(rowIndex, columnIndex);
+        return columns.get(columnIndex).get(rowIndex);
     }
 
     public <T> DoubleMatrix getColumn(@Nonnull T columnObj) {
         Integer columnIndex = columnIndexMap.get(columnObj.toString());
         if (columnIndex == null)
             throw new IllegalArgumentException("invalid column name " + columnObj);
-        return this.values.getColumn(columnIndex);
+        return getColumn(columnIndex.intValue());
     }
 
     public DoubleMatrix getColumn(int columnIndex) {
-        return this.values.getColumn(columnIndex);
+        return columns.get(columnIndex).dup();
     }
 
     public <T> void setColumn(
@@ -98,8 +99,13 @@ public class ColumnIndexedDoubleMatrix {
         Integer columnIndex = columnIndexMap.get(columnObj.toString());
         if (columnIndex == null)
             throw new IllegalArgumentException("invalid column name " + columnObj.toString());
-        DoubleMatrix oldColumn = this.values.getColumn(columnIndex);
-        DoubleMatrix newColumn = remappingFunction.apply(oldColumn);
-        this.values.putColumn(columnIndex, newColumn);
+        DoubleMatrix column = columns.get(columnIndex);
+        column.putColumn(0, remappingFunction.apply(column.dup()));
+    }
+
+    private void requireColumnShape(DoubleMatrix vector) {
+        if (vector.columns != 1 || vector.rows != numRows) {
+            throw new IllegalArgumentException("Expected a column with " + numRows + " rows");
+        }
     }
 }

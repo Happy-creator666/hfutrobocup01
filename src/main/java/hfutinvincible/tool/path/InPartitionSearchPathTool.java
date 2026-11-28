@@ -1,11 +1,7 @@
 package hfutinvincible.tool.path;
 
 import adf.core.agent.communication.MessageManager;
-import adf.core.agent.develop.DevelopData;
 import adf.core.agent.info.AgentInfo;
-import adf.core.agent.info.ScenarioInfo;
-import adf.core.agent.info.WorldInfo;
-import adf.core.agent.module.ModuleManager;
 import hfutinvincible.Tuple2;
 import hfutinvincible.anno.After;
 import hfutinvincible.anno.AgentType;
@@ -14,7 +10,6 @@ import hfutinvincible.anno.HfutTool;
 import hfutinvincible.tool.LifeCycle;
 import hfutinvincible.tool.edge.AreaPassableTool;
 import hfutinvincible.tool.edge.HFUTEdge;
-import hfutinvincible.tool.human.HumanPositionTool;
 import hfutinvincible.tool.misc.HFUTGeometryTool;
 import hfutinvincible.tool.misc.OptionsTool;
 import org.apache.log4j.Logger;
@@ -29,174 +24,129 @@ import rescuecore2.worldmodel.EntityID;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.util.*;
-import java.util.stream.Collectors;
+import java.util.function.BiFunction;
 
 @HfutTool
 @AgentType({AmbulanceTeam.class, FireBrigade.class, PoliceForce.class})
 public class InPartitionSearchPathTool implements LifeCycle {
-    @Autowired
-    Logger logger;
+    @Autowired Logger logger;
+    @Autowired AgentInfo agentInfo;
+    @Autowired AreaPassableTool areaPassableTool;
 
-    @Autowired
-    AgentInfo agentInfo;
-    @Autowired
-    WorldInfo worldInfo;
-    @Autowired
-    ScenarioInfo scenarioInfo;
-    @Autowired
-    ModuleManager moduleManager;
-    @Autowired
-    DevelopData developData;
+    private record QueueEntry(HFUTEdge edge, double cost) {}
+    private record SearchInputs(EntityID area, double x, double y, long costRevision, List<QueueEntry> exits) {}
 
-    /** 记录每个结点的前趋 */
-    private Map<HFUTEdge, HFUTEdge> predecessorMap;
-    /** 记录到每个结点的通行代价 */
-    private Map<HFUTEdge, Double> passCostMap;
-
-    //Tools
-    @Autowired
-    AreaPassableTool areaPassableTool;
-    @Autowired
-    HumanPositionTool humanPositionTool;
+    private final Map<HFUTEdge, HFUTEdge> predecessorMap = new HashMap<>();
+    private final Map<HFUTEdge, Double> passCostMap = new HashMap<>();
+    private final PriorityQueue<QueueEntry> frontier = new PriorityQueue<>(Comparator.comparingDouble(QueueEntry::cost));
+    private SearchInputs previousInputs;
 
     @Override
     @After({"AreaPassableTool"})
     public void updateInfo(MessageManager messageManager) {
+        long startedAt = System.nanoTime();
+        Area from = agentInfo.getPositionArea();
+        CoordinateXY position = new CoordinateXY(agentInfo.getX(), agentInfo.getY());
+        Class<? extends StandardEntity> agentType = agentInfo.me().getClass();
+        List<HFUTEdge> exits = areaPassableTool.getHfutEdgesOf(from.getID());
+        List<QueueEntry> seeds = new ArrayList<>();
+        if (exits != null) {
+            for (HFUTEdge edge : exits) {
+                double cost = areaPassableTool.getPoint2EdgePassCostByAgentType(position, from, edge, agentType);
+                if (Double.isFinite(cost)) seeds.add(new QueueEntry(edge, cost));
+            }
+        }
 
-
-        // 还是直接以整个地图为目标，花不了多少时间
-        long currentTime = System.currentTimeMillis();
-        Set<HFUTEdge> edges = worldInfo.getAllEntities()
-                .stream()
-                .filter(Area.class::isInstance)
-                .map(StandardEntity::getID)
-                .map(areaId -> this.areaPassableTool.getHfutEdgesOf(areaId))
-                .filter(Objects::nonNull)
-                .flatMap(List::stream)
-                .collect(Collectors.toSet());
-        dijkstra(edges);
-        logger.info("---------- [" + (System.currentTimeMillis() - currentTime) + "ms]");
+        // The local free-space polygon can change a start cost without changing any edge pair.
+        SearchInputs inputs = new SearchInputs(from.getID(), position.x, position.y,
+                areaPassableTool.getCostRevision(), List.copyOf(seeds));
+        boolean reuse = inputs.equals(previousInputs);
+        if (!reuse) {
+            previousInputs = null;
+            try {
+                dijkstra(seeds, areaPassableTool.getEdgePairPassCostEvaluatorByType(agentType));
+                previousInputs = inputs;
+            } catch (RuntimeException failure) {
+                frontier.clear();
+                passCostMap.clear();
+                predecessorMap.clear();
+                throw failure;
+            }
+        }
+        if (logger.isInfoEnabled()) {
+            logger.info("Global path costs: cycle=" + agentInfo.getTime() + ", reused=" + reuse
+                    + ", reachableEdges=" + passCostMap.size() + ", elapsedUs=" + (System.nanoTime() - startedAt) / 1_000);
+        }
     }
 
-    /**
-     * 计算一条从我所在 area 到目标边的最短边路径和对应的通行代价
-     * @param toEdge 目标边
-     * @return 如果找不到所有边都在我所在分区内的路径，返回 null
-     */
     @Nullable
     public Tuple2<LinkedList<HFUTEdge>, Double> getEdgePathAndCost(@Nonnull HFUTEdge toEdge) {
-        if (this.passCostMap.containsKey(toEdge)) {
-            // 根据前趋 map 重构路径
-            LinkedList<HFUTEdge> edgePath = new LinkedList<>();
-            HFUTEdge iter = toEdge;
-            do {
-                edgePath.addFirst(iter);
-                iter = this.predecessorMap.get(iter);
-            } while (iter != null);
-            return Tuple2.of(edgePath, this.passCostMap.get(toEdge));
+        Double cost = passCostMap.get(toEdge);
+        if (cost == null) return null;
+        LinkedList<HFUTEdge> path = new LinkedList<>();
+        for (HFUTEdge edge = toEdge; edge != null; edge = predecessorMap.get(edge)) {
+            path.addFirst(edge);
         }
-        return null;
+        return Tuple2.of(path, cost);
     }
 
-    /**
-     * 计算一条从我所在 area 到目标 area 的最短边路径和对应的通行代价
-     * @param toAreaId 目标 area
-     * @return 如果找不到所有边都在我所在分区内的路径，返回 null
-     */
     @Nullable
-    public Tuple2<LinkedList<HFUTEdge>, Double> getEdgePathAndCost(@Nonnull StandardEntity toAreaId) {
-        List<HFUTEdge> edges = areaPassableTool.getHfutEdgesOf(toAreaId.getID());
-        if (edges == null || edges.isEmpty())
-            return null;
-        return edges.stream()
-                .map(this::getEdgePathAndCost)
-                .filter(Objects::nonNull)
-                .min(Comparator.comparingDouble(t -> t.e1))
-                .orElse(null);
+    public Tuple2<LinkedList<HFUTEdge>, Double> getEdgePathAndCost(@Nonnull StandardEntity toArea) {
+        HFUTEdge best = bestEntrance(toArea);
+        return best == null ? null : getEdgePathAndCost(best);
     }
 
-    /**
-     * 计算一条我所在 area 到目标边的最小通行代价
-     * @param toEdge 目标边
-     * @return 如果找不到所有边都在我所在分区内的路径，返回 null
-     */
     @Nullable
     public Double getCost(@Nonnull HFUTEdge toEdge) {
-        return this.passCostMap.get(toEdge);
+        return passCostMap.get(toEdge);
     }
 
-    /**
-     * 计算一条我所在 area 到目标边的最小通行代价
-     * @param toEdge 目标边
-     */
     public double getCostOrDefault(@Nonnull HFUTEdge toEdge) {
-        return this.passCostMap.getOrDefault(toEdge, Double.MAX_VALUE);
+        return passCostMap.getOrDefault(toEdge, Double.MAX_VALUE);
     }
 
-    public double getCostOrDefault(@Nonnull StandardEntity toAreaId) {
-        Tuple2<LinkedList<HFUTEdge>, Double> result = this.getEdgePathAndCost(toAreaId);
-        return  result == null ? Double.MAX_VALUE : result.e1;
+    public double getCostOrDefault(@Nonnull StandardEntity toArea) {
+        HFUTEdge best = bestEntrance(toArea);
+        return best == null ? Double.MAX_VALUE : passCostMap.get(best);
     }
 
-    //////////////////////////////////////////////////
+    @Nullable
+    private HFUTEdge bestEntrance(StandardEntity toArea) {
+        List<HFUTEdge> edges = areaPassableTool.getHfutEdgesOf(toArea.getID());
+        if (edges == null) return null;
+        HFUTEdge best = null;
+        double bestCost = Double.MAX_VALUE;
+        for (HFUTEdge edge : edges) {
+            double cost = getCostOrDefault(edge);
+            if (cost < bestCost) {
+                best = edge;
+                bestCost = cost;
+            }
+        }
+        return best;
+    }
 
-    private void dijkstra(@Nonnull final Set<HFUTEdge> targets) {
-
-        this.predecessorMap = new HashMap<>();
-        this.passCostMap = new HashMap<>();
-        final Map<HFUTEdge, Double> searchCostMap = new HashMap<>();
-        final PriorityQueue<HFUTEdge> searchQueue = new PriorityQueue<>(
-                Comparator.comparingDouble(e -> searchCostMap.getOrDefault(e, Double.MAX_VALUE)));
-
-        // 我所在 area 的所有边先全部加入队列
-        final List<HFUTEdge> mePosAreaEdges = areaPassableTool.getHfutEdgesOf(agentInfo.getPosition());
-
-        if (mePosAreaEdges == null) {
-            String errMsg = "Cannot get edges of my position area.";
-            logger.error(errMsg);
-            throw new RuntimeException(errMsg);
+    private void dijkstra(List<QueueEntry> seeds, BiFunction<HFUTEdge, HFUTEdge, Double> edgeCost) {
+        predecessorMap.clear();
+        passCostMap.clear();
+        for (QueueEntry seed : seeds) {
+            if (seed.cost() < getCostOrDefault(seed.edge())) {
+                passCostMap.put(seed.edge(), seed.cost());
+                frontier.add(seed);
+            }
         }
 
-        double mePosX = agentInfo.getX();
-        double mePosY = agentInfo.getY();
-        for (HFUTEdge hfutEdge : mePosAreaEdges) {
-            double initialCost = areaPassableTool.getPoint2EdgePassCostByAgentType(
-                    new CoordinateXY(mePosX, mePosY),
-                    humanPositionTool.getMyPositionArea(),
-                    hfutEdge,
-                    agentInfo.me().getClass());
-            searchCostMap.put(hfutEdge, initialCost);
-            searchQueue.offer(hfutEdge);
-        }
-
-        // 不断扩展搜索边界，直至搜索队列为空
-        while (!searchQueue.isEmpty()) {
-            HFUTEdge currEdge = searchQueue.poll();
-            double currCost = searchCostMap.get(currEdge);
-
-            // currEdge 是搜索目标，则此时其最小通行代价已经确定
-            // 就是 currCost，将其加入 passCostMap
-            this.passCostMap.put(currEdge, currCost);
-            for (HFUTEdge adjacentEdge : areaPassableTool.getAdjacentEdges(currEdge)) {
-                // adjacentEdge 不是搜索目标，跳过
-                if (!targets.contains(adjacentEdge))
-                    continue;
-                // 到 adjacentEdge 的最短路已经确定，跳过
-                if (this.passCostMap.containsKey(adjacentEdge))
-                    continue;
-                // 可通行且长度大于 EDGE_PASSABLE_MIN_LENGTH 的邻接边作为邻接结点
-                if (HFUTGeometryTool.getLength(adjacentEdge.getEdge()) < OptionsTool.EDGE_PASSABLE_MIN_LENGTH)
-                    continue;
-                double newCost = currCost + areaPassableTool.getEdgePairPassCostByAgentType(
-                        currEdge, adjacentEdge, agentInfo.me().getClass());
-                // 可以继续扩展
-                if (newCost < searchCostMap.getOrDefault(adjacentEdge, Double.MAX_VALUE)) {
-                    // 更新 cost
-                    searchCostMap.put(adjacentEdge, newCost);
-                    // 记录当前前趋
-                    this.predecessorMap.put(adjacentEdge, currEdge);
-                    // 加入搜索队列
-                    searchQueue.offer(adjacentEdge);
+        // The existing per-agent adjacency graph already contains all map edges.
+        while (!frontier.isEmpty()) {
+            QueueEntry current = frontier.remove();
+            if (current.cost() != getCostOrDefault(current.edge())) continue;
+            for (HFUTEdge neighbour : areaPassableTool.getAdjacentEdges(current.edge())) {
+                if (HFUTGeometryTool.getLength(neighbour.getEdge()) < OptionsTool.EDGE_PASSABLE_MIN_LENGTH) continue;
+                double cost = current.cost() + edgeCost.apply(current.edge(), neighbour);
+                if (cost < getCostOrDefault(neighbour)) {
+                    passCostMap.put(neighbour, cost);
+                    predecessorMap.put(neighbour, current.edge());
+                    frontier.add(new QueueEntry(neighbour, cost));
                 }
             }
         }

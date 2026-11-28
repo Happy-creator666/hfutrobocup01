@@ -36,6 +36,7 @@ public class AmbulanceDecisionTool implements LifeCycle {
     public enum RouteStatus { FOUND, UNREACHABLE, DEFERRED }
     public record Route(RouteStatus status, List<EntityID> path, double steps) {}
     private record Pair(EntityID from, EntityID to) {}
+    private record Pickup(Civilian patient, double releasedIn) {}
     private final Map<Pair, Route> routes = new HashMap<>();
     private final Set<Pair> reusedRoutes = new HashSet<>();
     private final Map<EntityID, Double> transportEstimates = new HashMap<>();
@@ -50,6 +51,8 @@ public class AmbulanceDecisionTool implements LifeCycle {
     private int retainedAt;
     private double retainedSteps;
     private int shortlistOffset;
+    private EntityID waitingArea;
+    private int waitUntil;
 
     protected long now() { return System.nanoTime(); }
 
@@ -201,14 +204,68 @@ public class AmbulanceDecisionTool implements LifeCycle {
         beginCycle();
         Area here = humanPositionTool.getMyPositionArea();
         double transport = transportEstimate(here, true);
-        return ids.stream().filter(id -> !loadCooldown.containsKey(id))
+        List<EntityID> ranked = ids.stream().distinct()
                 .filter(id -> worldInfo.getEntity(id) instanceof Civilian human && injured(human))
+                .filter(id -> here.getID().equals(humanPositionTool.getPosition(id)))
                 .filter(id -> Integer.valueOf(0).equals(buriednessTool.getBuriedness(id)))
                 .map(id -> Tuple2.of(id, estimate((Civilian) worldInfo.getEntity(id), 0, 0, transport)))
                 .filter(pair -> pair.e1.feasible())
                 .sorted(Comparator.<Tuple2<EntityID, RescuePolicy.Estimate>>comparingDouble(pair -> pair.e1.score())
                         .thenComparingInt(pair -> pair.e0.getValue()))
                 .map(pair -> pair.e0).toList();
+        List<EntityID> vehicles = availableVehicles(humanPositionTool.getHumanIdsOnArea(here.getID()));
+        vehicles.removeIf(id -> !here.getID().equals(humanPositionTool.getPosition(id)));
+        vehicles.add(agentInfo.getID());
+        vehicles.sort(Comparator.comparingInt(EntityID::getValue));
+        if (vehicles.size() == 1) {
+            return ranked.stream().filter(id -> !loadCooldown.containsKey(id)).toList();
+        }
+        // Every vehicle on site has an ETA of zero. Assign distinct patients by vehicle ID.
+        int slot = vehicles.indexOf(agentInfo.getID());
+        if (slot >= ranked.size()) return List.of();
+        EntityID assigned = ranked.get(slot);
+        // Preserve the other vehicles' assignments even when our own load is cooling down.
+        return loadCooldown.containsKey(assigned) ? List.of() : List.of(assigned);
+    }
+
+    public boolean waitForDigging(Area here, Collection<EntityID> buriedIds) {
+        beginCycle();
+        clearWaitAfterDeparture(here.getID());
+        int maxWait = params.getInt("onSiteWaitSteps", 2);
+        // New reports can end the wait early, but do not extend the original deadline.
+        int remaining = waitingArea == null ? maxWait : Math.min(maxWait, waitUntil - cycle);
+        if (remaining <= 0) return false;
+
+        Set<EntityID> inSight = worldInfo.getChanged().getChangedEntities();
+        boolean onlyKnownVictim = hasSingleKnownBuried(here);
+        double transport = Double.NaN;
+        for (EntityID id : buriedIds) {
+            if (!inSight.contains(id) || !here.getID().equals(humanPositionTool.getPosition(id))) continue;
+            if (!(worldInfo.getEntity(id) instanceof Civilian human) || !injured(human)) continue;
+            Integer work = buriednessTool.getBuriedness(id);
+            if (work == null || work <= 0) continue;
+            long workers = firefightersForVictim(here, id, onlyKnownVictim).stream()
+                    .filter(inSight::contains)
+                    .filter(worker -> here.getID().equals(humanPositionTool.getPosition(worker)))
+                    .filter(worker -> Integer.valueOf(0).equals(buriednessTool.getBuriedness(worker)))
+                    .count();
+            if (workers == 0) continue;
+            double digging = Math.ceil(work / (double) workers);
+            if (digging > remaining) continue;
+            if (Double.isNaN(transport)) transport = transportEstimate(here, true);
+            if (estimate(human, 0, digging, transport).feasible() && isAllowed(here)) {
+                if (waitingArea == null) {
+                    waitingArea = here.getID();
+                    waitUntil = cycle + maxWait;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void clearWaitAfterDeparture(EntityID currentArea) {
+        if (waitingArea != null && !waitingArea.equals(currentArea)) waitingArea = null;
     }
 
     public void deferFailedLoad(EntityID humanId) {
@@ -236,40 +293,123 @@ public class AmbulanceDecisionTool implements LifeCycle {
                 }).toList();
     }
 
-    private double diggingDelay(Area target, int buriedness, double arrival) {
-        if (buriedness == 0) return 0;
-        List<EntityID> firefighters = freshClaims(target, FireBrigade.class);
-        if (firefighters.isEmpty()) return Double.POSITIVE_INFINITY;
-        List<Double> arrivals = firefighters.stream().map(this::position).filter(Objects::nonNull)
-                .map(area -> travelEstimate(area, target)).toList();
-        double release = RescuePolicy.diggingCompletion(buriedness, arrivals);
+    private boolean hasSingleKnownBuried(Area target) {
+        return humanPositionTool.getHumanIdsOnArea(target.getID()).stream()
+                .filter(id -> target.getID().equals(humanPositionTool.getPosition(id)))
+                .filter(id -> worldInfo.getEntity(id) instanceof Human human && (!human.isHPDefined() || human.getHP() > 0))
+                .map(buriednessTool::getBuriedness)
+                .filter(Objects::nonNull)
+                .filter(work -> work > 0)
+                .limit(2).count() == 1;
+    }
+
+    private Set<EntityID> firefightersForVictim(Area target, EntityID victim, boolean onlyKnownVictim) {
+        Set<EntityID> firefighters = agentTargetAreaTool.getFirefightersRescuing(target.getID(), victim, cycle);
+        if (onlyKnownVictim) {
+            for (EntityID firefighter : freshClaims(target, FireBrigade.class)) {
+                if (agentTargetAreaTool.getFireRescueClaim(firefighter, cycle) == null) firefighters.add(firefighter);
+            }
+        }
+        firefighters.removeIf(id -> !(worldInfo.getEntity(id) instanceof FireBrigade firefighter)
+                || (firefighter.isHPDefined() && firefighter.getHP() <= 0)
+                || (firefighter.isBuriednessDefined() && firefighter.getBuriedness() > 0)
+                || buriednessTool.isBuried(id));
+        return firefighters;
+    }
+
+    private double diggingDelay(Area target, EntityID victim, int buriedness, double arrival, boolean onlyKnownVictim) {
+        double release = diggingCompletion(target, victim, buriedness, onlyKnownVictim);
         return release <= arrival + positive("rendezvousLeadSteps", 5) ? release : Double.POSITIVE_INFINITY;
+    }
+
+    private double diggingCompletion(Area target, EntityID victim, int buriedness, boolean onlyKnownVictim) {
+        if (buriedness == 0) return 0;
+        List<Double> arrivals = new ArrayList<>();
+        for (EntityID firefighter : firefightersForVictim(target, victim, onlyKnownVictim)) {
+            AgentTargetAreaTool.FireRescueClaim claim = agentTargetAreaTool.getFireRescueClaim(firefighter, cycle);
+            Area current = position(firefighter);
+            if (claim != null) {
+                if (current != null && !target.equals(current)
+                        && humanPositionTool.getUpdateTime(firefighter) >= claim.reportedAt()) continue;
+                // The direct rescue report identifies both the victim and the firefighter's work site.
+                arrivals.add(0.0);
+            } else if (current != null) {
+                arrivals.add(travelEstimate(current, target));
+            }
+        }
+        return RescuePolicy.diggingCompletion(buriedness, arrivals);
     }
 
     public boolean isAllowed(Area target) {
         beginCycle();
         if (target instanceof Refuge) return true;
-        int demand = 0;
-        double transport = transportEstimate(target, false);
+        List<EntityID> vehicles = availableVehicles(freshClaims(target, AmbulanceTeam.class));
+        vehicles.add(agentInfo.getID());
+        Map<EntityID, Double> arrivals = new HashMap<>();
+        for (EntityID vehicle : vehicles) {
+            Area area = vehicle.equals(agentInfo.getID()) ? humanPositionTool.getMyPositionArea() : position(vehicle);
+            if (area != null) arrivals.put(vehicle, travelEstimate(area, target));
+        }
+        vehicles.removeIf(vehicle -> !arrivals.containsKey(vehicle));
+        vehicles.sort(Comparator.<EntityID>comparingDouble(arrivals::get).thenComparingInt(EntityID::getValue));
+
+        boolean knownInjured = false;
+        boolean onlyKnownVictim = hasSingleKnownBuried(target);
+        List<Pickup> pending = new ArrayList<>();
         for (EntityID id : humanPositionTool.getHumanIdsOnArea(target.getID())) {
             if (!(worldInfo.getEntity(id) instanceof Civilian human) || !injured(human)) continue;
+            if (!target.getID().equals(humanPositionTool.getPosition(id))) continue;
+            knownInjured = true;
             Integer buried = buriednessTool.getBuriedness(id);
-            if (buried != null && estimate(human, travelEstimate(humanPositionTool.getMyPositionArea(), target),
-                    diggingDelay(target, buried, travelEstimate(humanPositionTool.getMyPositionArea(), target)), transport).feasible()) demand++;
+            if (buried == null) continue;
+            double release = diggingCompletion(target, id, buried, onlyKnownVictim);
+            if (Double.isFinite(release)) pending.add(new Pickup(human, release));
         }
-        demand = Math.max(1, Math.min(demand, positive("maxResponders", 8)));
-        List<EntityID> responders = new ArrayList<>(freshClaims(target, AmbulanceTeam.class));
-        // A known loaded teammate is transporting, not available for another pickup.
+        if (!knownInjured) return vehicles.get(0).equals(agentInfo.getID());
+        if (pending.isEmpty()) return false;
+        double transport = transportEstimate(target, false);
+        int maxResponders = positive("maxResponders", 8);
+        int rendezvousLead = positive("rendezvousLeadSteps", 5);
+        int assigned = 0;
+        for (EntityID vehicle : vehicles) {
+            double arrival = arrivals.get(vehicle);
+            Pickup best = null;
+            double earliestDeadline = Double.POSITIVE_INFINITY;
+            for (Pickup pickup : pending) {
+                if (pickup.releasedIn() > arrival + rendezvousLead) continue;
+                var estimate = estimate(pickup.patient(), arrival, pickup.releasedIn(), transport);
+                if (!estimate.feasible()) continue;
+                // Digging can overlap travel. Match by the latest viable arrival, including that overlap.
+                double latestArrival = Math.max(arrival, pickup.releasedIn()) + estimate.slack();
+                if (best == null || latestArrival < earliestDeadline || (latestArrival == earliestDeadline
+                        && pickup.patient().getID().getValue() < best.patient().getID().getValue())) {
+                    best = pickup;
+                    earliestDeadline = latestArrival;
+                }
+            }
+            if (vehicle.equals(agentInfo.getID())) return best != null;
+            if (best != null) {
+                pending.remove(best);
+                if (++assigned >= maxResponders || pending.isEmpty()) return false;
+            }
+        }
+        return false;
+    }
+
+    private List<EntityID> availableVehicles(Collection<EntityID> candidates) {
+        List<EntityID> vehicles = new ArrayList<>();
+        for (EntityID id : candidates) {
+            if (!id.equals(agentInfo.getID()) && worldInfo.getEntity(id) instanceof AmbulanceTeam ambulance
+                    && (!ambulance.isHPDefined() || ambulance.getHP() > 0)
+                    && (!ambulance.isBuriednessDefined() || ambulance.getBuriedness() == 0)
+                    && !buriednessTool.isBuried(id)) vehicles.add(id);
+        }
+        if (vehicles.isEmpty()) return vehicles;
         Set<EntityID> loaded = worldInfo.getEntitiesOfType(StandardEntityURN.CIVILIAN).stream()
                 .map(entity -> humanPositionTool.getPosition(entity.getID()))
                 .filter(Objects::nonNull).collect(Collectors.toSet());
-        responders.removeIf(loaded::contains);
-        responders.add(agentInfo.getID());
-        responders.sort(Comparator.<EntityID>comparingDouble(id -> {
-            Area area = id.equals(agentInfo.getID()) ? humanPositionTool.getMyPositionArea() : position(id);
-            return area == null ? Double.POSITIVE_INFINITY : travelEstimate(area, target);
-        }).thenComparingInt(EntityID::getValue));
-        return responders.indexOf(agentInfo.getID()) < demand;
+        vehicles.removeIf(loaded::contains);
+        return vehicles;
     }
 
     private double buildingScore(Area target, double arrival) {
@@ -277,13 +417,15 @@ public class AmbulanceDecisionTool implements LifeCycle {
         boolean knownInjured = false;
         double best = Double.POSITIVE_INFINITY;
         double transport = Double.NaN;
+        boolean onlyKnownVictim = hasSingleKnownBuried(target);
         for (EntityID id : humanPositionTool.getHumanIdsOnArea(target.getID())) {
             if (!(worldInfo.getEntity(id) instanceof Civilian human) || !injured(human)) continue;
             knownInjured = true;
             if (Double.isNaN(transport)) transport = transportEstimate(target, false);
             Integer buried = buriednessTool.getBuriedness(id);
             if (buried == null) continue;
-            RescuePolicy.Estimate estimate = estimate(human, arrival, diggingDelay(target, buried, arrival), transport);
+            RescuePolicy.Estimate estimate = estimate(human, arrival,
+                    diggingDelay(target, id, buried, arrival, onlyKnownVictim), transport);
             if (estimate.feasible()) { possible++; best = Math.min(best, estimate.score()); }
         }
         if (knownInjured) return possible == 0 ? Double.POSITIVE_INFINITY : best / Math.sqrt(possible);
@@ -322,7 +464,8 @@ public class AmbulanceDecisionTool implements LifeCycle {
                 Civilian human = (Civilian) entity;
                 if (injured(human)) {
                     Area area = position(human.getID());
-                    if (area != null) addBuilding(pool, area.getID());
+                    if (area instanceof Road) pool.put(area.getID(), area);
+                    else if (area != null) addBuilding(pool, area.getID());
                 }
             }
         }
@@ -411,6 +554,7 @@ public class AmbulanceDecisionTool implements LifeCycle {
     @Override
     @After({"AgentTargetAreaTool"})
     public void afterCalc(CalcContext context) {
+        if (waitingArea != null) clearWaitAfterDeparture(humanPositionTool.getMyPositionAreaId());
         Area target = context.getTarget();
         EntityID next = target == null || context.getResultAction() == null ? null : target.getID();
         if (!Objects.equals(next, committed)) committedAt = agentInfo.getTime();

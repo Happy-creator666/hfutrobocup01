@@ -17,6 +17,9 @@ import hfutinvincible.debug.Painter;
 import hfutinvincible.debug.paintable.Paintable;
 import hfutinvincible.message.UnavailableMessage;
 import hfutinvincible.tool.comm.MessageManageTool;
+import hfutinvincible.tool.edge.AreaPassableTool;
+import hfutinvincible.tool.human.BuriednessTool;
+import hfutinvincible.tool.human.HumanPositionTool;
 import hfutinvincible.tool.misc.OptionsTool;
 import org.apache.log4j.Logger;
 import rescuecore2.standard.entities.*;
@@ -24,6 +27,7 @@ import rescuecore2.worldmodel.EntityID;
 import rescuecore2.misc.geometry.Point2D;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import java.awt.*;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -35,6 +39,9 @@ import java.util.stream.Stream;
 @AgentType({AmbulanceTeam.class, FireBrigade.class, PoliceForce.class})
 public class UnavailableTargetTool implements LifeCycle{
     private final Map<EntityID, Map<UnavailableType, Integer>> lastUnavailableTimeMap;
+    private final Map<EntityID, Integer> noBuriedReportedAt = new HashMap<>();
+    private final Set<EntityID> noBuriedObservedThisCycle = new HashSet<>();
+    private final Map<EntityID, EntityID> fireTargetBlockingAreas = new HashMap<>();
 
     /**
      * 本周期我看到的 unavailable 的 targets
@@ -56,6 +63,9 @@ public class UnavailableTargetTool implements LifeCycle{
     //Tools
     @Autowired
     MessageManageTool messageTool;
+    @Autowired BuriednessTool buriednessTool;
+    @Autowired HumanPositionTool humanPositionTool;
+    @Autowired AreaPassableTool areaPassableTool;
 
     public UnavailableTargetTool(){
         this.lastUnavailableTimeMap = new HashMap<>();
@@ -63,10 +73,11 @@ public class UnavailableTargetTool implements LifeCycle{
     }
 
     @Override
-    @After({"MessageManageTool"})
+    @After({"MessageManageTool", "BuriednessTool", "AreaPassableTool"})
     public void updateInfo(MessageManager messageManager) {
         logger.debug("------------ updateInfo " + agentInfo.getTime());
         unavailableTargetsISee.clear();
+        noBuriedObservedThisCycle.clear();
 
         // 从消息更新
         messageTool.getReceivedMessages(UnavailableMessage.class)
@@ -74,7 +85,8 @@ public class UnavailableTargetTool implements LifeCycle{
                     UnavailableType type = m.getUnavailableType();
                     EntityID unavailableTarget = m.getUnavailableTarget();
                     if (type == UnavailableType.noBuried && worldInfo.getEntity(agentInfo.getID()) instanceof FireBrigade)
-                        setUnavailableAndWait(unavailableTarget, type, Integer.MAX_VALUE, false);
+                        setUnavailableAndWait(unavailableTarget, type,
+                                Math.max(1, new Params("FbExecutor").getInt("waitForNoBuried", 10)), false);
                     else if (type == UnavailableType.noHurtDefinitely && worldInfo.getEntity(agentInfo.getID()) instanceof AmbulanceTeam)
                         setUnavailableAndWait(unavailableTarget, type,
                                 Math.max(1, new Params("AtExecutor").getInt("waitForNoHurtNotSure", 10)), false);
@@ -97,6 +109,58 @@ public class UnavailableTargetTool implements LifeCycle{
                 }
             }
             logger.info("areaId=" + areaId + ", minWaitType=" + minWaitType + ", waitTime=" + maxWaitTime);
+        }
+
+        if (agentInfo.me() instanceof FireBrigade) {
+            refreshFireTargets();
+        }
+    }
+
+    private void refreshFireTargets() {
+        noBuriedReportedAt.keySet().removeIf(id -> !isUnavailable(id, UnavailableType.noBuried));
+        if (!noBuriedReportedAt.isEmpty()) {
+            buriednessTool.getBuriedHumanIds().forEach(humanId -> {
+                if (!(worldInfo.getEntity(humanId) instanceof Human human)
+                        || human.isHPDefined() && human.getHP() <= 0) return;
+                EntityID areaId = humanPositionTool.getPositionAreaId(humanId);
+                Integer reportTime = noBuriedReportedAt.get(areaId);
+                int burialTime = buriednessTool.getUpdateTime(humanId);
+                if (reportTime != null && burialTime >= reportTime && burialTime >= agentInfo.getTime() - 1) {
+                    lastUnavailableTimeMap.get(areaId).put(UnavailableType.noBuried, 0);
+                    noBuriedReportedAt.remove(areaId);
+                }
+            });
+        }
+
+        if (fireTargetBlockingAreas.isEmpty()) return;
+        Set<EntityID> reopenedAreas = new HashSet<>();
+        areaPassableTool.getNewPassableEdgePairs().forEach(pair -> {
+            EntityID areaId = areaPassableTool.getAreaIdBetween(pair.first(), pair.second());
+            if (areaId != null && areaPassableTool.getPassability(pair.first(), pair.second()) > 0) {
+                reopenedAreas.add(areaId);
+            }
+        });
+        var changes = worldInfo.getChanged();
+        for (EntityID areaId : changes.getChangedEntities()) {
+            if (worldInfo.getEntity(areaId) instanceof Road road && road.isBlockadesDefined()
+                    && road.getBlockades().isEmpty()
+                    && changes.getChangedProperty(areaId, road.getBlockadesProperty().getURN()) != null) {
+                reopenedAreas.add(areaId);
+            }
+        }
+        fireTargetBlockingAreas.entrySet().removeIf(entry -> {
+            EntityID targetId = entry.getKey();
+            if (!isUnavailable(targetId, UnavailableType.block)) return true;
+            if (!reopenedAreas.contains(entry.getValue())) return false;
+            lastUnavailableTimeMap.get(targetId).put(UnavailableType.block, 0);
+            return true;
+        });
+    }
+
+    public void waitForFireTargetAccess(EntityID targetId, @Nullable EntityID blockedAreaId, int waitTime) {
+        setUnavailableAndWait(targetId, UnavailableType.block, waitTime, blockedAreaId != null);
+        if (blockedAreaId != null) {
+            fireTargetBlockingAreas.put(targetId, blockedAreaId);
         }
     }
 
@@ -125,6 +189,11 @@ public class UnavailableTargetTool implements LifeCycle{
             boolean fromSight
     ) {
         if (fromSight) unavailableTargetsISee.add(unavailableTargetAreaId);
+        if (unavailableType == UnavailableType.noBuried) {
+            int reportTime = agentInfo.getTime() - (fromSight ? 0 : 1);
+            noBuriedReportedAt.merge(unavailableTargetAreaId, reportTime, Math::max);
+            if (fromSight) noBuriedObservedThisCycle.add(unavailableTargetAreaId);
+        }
 //        try {
 //            throw new RuntimeException();
 //        } catch (Exception e) {
@@ -183,6 +252,10 @@ public class UnavailableTargetTool implements LifeCycle{
      */
     public boolean isUnavailableTargetISee(@Nonnull EntityID areaId) {
         return unavailableTargetsISee.contains(areaId);
+    }
+
+    public boolean observedNoBuriedThisCycle(EntityID areaId) {
+        return noBuriedObservedThisCycle.contains(areaId);
     }
 
     /**

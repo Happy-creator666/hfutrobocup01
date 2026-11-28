@@ -1,107 +1,72 @@
 package hfutinvincible.tool.targetprovider;
 
-import adf.core.agent.Agent;
-import adf.core.agent.communication.MessageManager;
-import adf.core.agent.info.AgentInfo;
 import adf.core.agent.info.WorldInfo;
 import adf.core.agent.precompute.PrecomputeData;
-import hfutinvincible.Tuple2;
 import hfutinvincible.anno.AgentType;
 import hfutinvincible.anno.Autowired;
 import hfutinvincible.anno.HfutTool;
-import hfutinvincible.tool.*;
-import hfutinvincible.tool.building.BuildingEntranceTool;
+import hfutinvincible.tool.CalcContext;
+import hfutinvincible.tool.LifeCycle;
+import hfutinvincible.tool.Params;
+import hfutinvincible.tool.UnavailableTargetTool;
+import hfutinvincible.tool.UnavailableType;
 import hfutinvincible.tool.criterion.*;
-import hfutinvincible.tool.edge.AreaPassableTool;
-import hfutinvincible.tool.edge.HFUTEdge;
 import hfutinvincible.tool.human.HumanPositionTool;
 import hfutinvincible.tool.human.StuckInfoTool;
-import hfutinvincible.tool.human.StuckType;
+import hfutinvincible.tool.human.TargetBlockTool;
 import hfutinvincible.tool.misc.OptionsTool;
-import hfutinvincible.tool.partition.Partition;
 import hfutinvincible.tool.partition.StaticPartitionTool;
 import hfutinvincible.tool.path.InPartitionSearchPathTool;
-import org.apache.log4j.Logger;
 import org.jblas.DoubleMatrix;
-import rescuecore2.standard.entities.*;
+import rescuecore2.standard.entities.Area;
+import rescuecore2.standard.entities.PoliceForce;
+import rescuecore2.standard.entities.Road;
 import rescuecore2.worldmodel.EntityID;
 
 import javax.annotation.Nonnull;
-import java.util.*;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 
-import static hfutinvincible.tool.misc.MatrixUtils.linearMinMaxNormalization;
-import static hfutinvincible.tool.misc.MatrixUtils.maxPositivization;
-import static java.util.stream.Collectors.toList;
 @HfutTool
 @AgentType({PoliceForce.class})
 public class PfTargetProvider extends CriteriaBasedTargetProvider<Area> implements LifeCycle {
+    private static final double MAX_STUCK_TRAVEL_STEPS = 5;
+    private static final double QUALITY_WEIGHT = 0.8;
+    private static final double CONTINUE_BONUS = 0.15;
 
-    @Autowired
-    WorldInfo worldInfo;
-    @Autowired
-    Logger logger;
-// Data
-    /** 记录每个 area 上被卡的人 */
-    private final Map<EntityID, Set<EntityID>> stuckHumanMap;
-    /** 记录每个 area 上有哪些人 */
-    private final Map<EntityID, Set<EntityID>> humanOnPosMap;
-    /** 上一个周期选择的目标 */
+    @Autowired WorldInfo worldInfo;
+    @Autowired StaticPartitionTool staticPartitionTool;
+    @Autowired UnavailableTargetTool unavailableTargetTool;
+    @Autowired StuckInfoTool stuckInfoTool;
+    @Autowired HumanPositionTool humanPositionTool;
+    @Autowired InPartitionSearchPathTool inPartitionSearchPathTool;
+    @Autowired TargetBlockTool targetBlockTool;
+
+    @Autowired AreaEdgePairPassableCriterion areaEdgePairPassableCriterion;
+    @Autowired BuildingEntranceProximityCriterion buildingEntranceProximityCriterion;
+    @Autowired PathToTargetCriterion pathToTargetCriterion;
+    @Autowired RefugeEntranceProximityCriterion refugeEntranceProximityCriterion;
+    @Autowired StuckHumanConditionCriterion stuckHumanConditionCriterion;
+    @Autowired UnavailableCriterion unavailableCriterion;
+    @Autowired FbAndAtsTargetPathCriteria fbAndAtsTargetPathCriteria;
+    @Autowired PartitionCriterion partitionCriterion;
+    @Autowired TargetBlockCriterion targetBlockCriterion;
+    @Autowired PrevScoreCriterion prevScoreCriterion;
+    @Autowired HelpOuchCriterion helpOuchCriterion;
+
+    private final Params params = new Params("PfTargetProvider");
     private Area prevTarget;
-
-
-    @Autowired
-    StaticPartitionTool staticPartitionTool;
-
-    @Autowired
-    UnavailableTargetTool unavailableTargetTool;
-
-    @Autowired
-    StuckInfoTool stuckInfoTool;
-
-    @Autowired
-    HumanPositionTool humanPositionTool;
-
-    @Autowired
-    BuildingEntranceTool buildingEntranceTool;
-    @Autowired
-    InPartitionSearchPathTool inPartitionSearchPathTool;
-    @Autowired
-    AreaPassableTool areaPassableTool;
-    /** Criterion*/
-    @Autowired
-    AreaEdgePairPassableCriterion areaEdgePairPassableCriterion;
-    @Autowired
-    BuildingEntranceProximityCriterion buildingEntranceProximityCriterion;
-    @Autowired
-    PathToTargetCriterion pathToTargetCriterion;
-    @Autowired
-    RefugeEntranceProximityCriterion refugeEntranceProximityCriterion;
-    @Autowired
-    StuckHumanConditionCriterion stuckHumanConditionCriterion;
-    @Autowired
-    UnavailableCriterion unavailableCriterion;
-    @Autowired
-    FbAndAtsTargetPathCriteria fbAndAtsTargetPathCriteria;
-    @Autowired
-    PartitionCriterion partitionCriterion;
-    @Autowired
-    TargetBlockCriterion targetBlockCriterion;
-    @Autowired
-    PrevScoreCriterion prevScoreCriterion;
-    @Autowired
-    HelpOuchCriterion helpOuchCriterion;
-
-    private Params params = new Params(getClass().getSimpleName());
-
-    public PfTargetProvider(){
-        this.stuckHumanMap = new HashMap<>();
-        this.humanOnPosMap = new HashMap<>();
-    }
 
     @Override
     public void resume(PrecomputeData precomputeData) {
+        preparate();
+    }
+
+    @Override
+    public void preparate() {
         setCriteria(
                 areaEdgePairPassableCriterion,
                 buildingEntranceProximityCriterion,
@@ -118,206 +83,196 @@ public class PfTargetProvider extends CriteriaBasedTargetProvider<Area> implemen
     }
 
     @Override
-    public void updateInfo(MessageManager messageManager) {
-        this.stuckHumanMap.clear();
-        this.stuckInfoTool.getStuckHumanIds(OptionsTool.IGNORE_STUCK_HUMAN_AFTER)
-                .forEach(humanId -> {
-                    EntityID humanPosAreaId = humanPositionTool.getPositionAreaId(humanId);
-                    this.stuckHumanMap.compute(humanPosAreaId, (k, v) -> {
-                        Set<EntityID> ret = v == null ? new HashSet<>() : v;
-                        ret.add(humanId);
-                        return ret;
-                    });
-                });
-
-        // 更新 humanOnPosMap
-        this.humanOnPosMap.clear();
-        this.humanPositionTool.recordMap.forEach((humanId, value) -> {
-            EntityID humanPosId = value.getHumanPosId();
-            this.humanOnPosMap.compute(humanPosId, (k, v) -> {
-                Set<EntityID> ret = v == null ? new HashSet<>() : v;
-                ret.add(humanId);
-                return ret;
-            });
-        });
-    }
-
-    @Override
     public void afterCalc(CalcContext context) {
-        Area target = context.getTarget();
-        if(target!= null){
-            prevTarget=target;
-        }
+        prevTarget = context.getResultAction() == null ? null : context.getTarget();
     }
 
     @Nonnull
     @Override
     protected List<Area> generateCandidates() {
         Set<Area> candidates = new HashSet<>();
+        staticPartitionTool.getWorkingPartition().getElements()
+                .forEach(id -> addRoadCandidate(candidates, id));
+        for (EntityID id : targetBlockTool.getBlockedAreaIds()) {
+            addRoadCandidate(candidates, id);
+        }
 
-        // 分区里的建筑入口
-        staticPartitionTool.getWorkingPartition()
-                .getElements()
-                .filter(id -> !unavailableTargetTool.isUnavailable(
-                        id, UnavailableType.pfNoAction))
-                .map(worldInfo::getEntity)
-                .filter(Road.class::isInstance) // 只考虑 road，忽略所有建筑
-                .map(Area.class::cast)
-                .forEach(candidates::add);
-        // 卡住人的路
+        Set<EntityID> stuckPlaces = new HashSet<>();
         stuckInfoTool.getStuckHumanIds(OptionsTool.IGNORE_STUCK_HUMAN_AFTER)
-                .map(stuckHumanId -> humanPositionTool.getPositionAreaId(stuckHumanId))
+                .map(humanPositionTool::getPositionAreaId)
                 .filter(Objects::nonNull)
-                .filter(id -> !unavailableTargetTool.isUnavailable(
-                        id, UnavailableType.pfNoAction))
-                .flatMap(stuckHumanAreaId -> { // 将卡住的人所在的 area 和其周围 area 加入
-                    Area stuckHumanArea = (Area) worldInfo.getEntity(stuckHumanAreaId);
-                    if (stuckHumanArea == null)
-                        return Stream.of();
-                    Stream<Area> neighbors = stuckHumanArea.getNeighbours()
-                            .stream()
-                            .map(worldInfo::getEntity)
-                            .filter(Area.class::isInstance)
-                            .map(Area.class::cast);
-                    return Stream.concat(Stream.of(stuckHumanArea), neighbors);
-                })
-                .filter(area -> {
-                    List<HFUTEdge> edges = areaPassableTool.getHfutEdgesOf(area.getID());
-                    if (edges == null || edges.isEmpty())
-                        return false;
-                    double minPassCost = edges.stream()
-                            .mapToDouble(inPartitionSearchPathTool::getCostOrDefault)
-                            .min()
-                            .orElse(Double.MAX_VALUE);
-                    int minPassSteps = (int) (minPassCost / OptionsTool.MOVING_DISTANCE);
-                    return minPassSteps < 5;
-                })
-                .forEach(candidates::add);
+                .distinct()
+                .forEach(id -> {
+                    if (worldInfo.getEntity(id) instanceof Area area) {
+                        stuckPlaces.add(id);
+                        stuckPlaces.addAll(area.getNeighbours());
+                    }
+                });
+        Area here = humanPositionTool.getMyPositionArea();
+        for (EntityID id : stuckPlaces) {
+            if (!(worldInfo.getEntity(id) instanceof Area area) || candidates.contains(area)) continue;
+            if (here.equals(area) || inPartitionSearchPathTool.getCostOrDefault(area)
+                    < MAX_STUCK_TRAVEL_STEPS * OptionsTool.MOVING_DISTANCE) {
+                candidates.add(area);
+            }
+        }
 
-        if (prevTarget != null && !unavailableTargetTool.isUnavailable(prevTarget.getID(), UnavailableType.pfNoAction))
-            candidates.add(prevTarget);
-        logger.info("the time is "+agentInfo.getTime()+"candidates is"+candidates);
-        return new ArrayList<>(candidates);
+        if (prevTarget != null) candidates.add(prevTarget);
+        // The ranking sort is stable. Starting with ascending IDs makes equal scores deterministic.
+        List<Area> result = candidates.stream()
+                .filter(area -> !unavailableTargetTool.isUnavailable(area.getID(), UnavailableType.pfNoAction))
+                .sorted(Comparator.comparingInt(area -> area.getID().getValue()))
+                .toList();
+        if (logger.isDebugEnabled()) logger.debug("Police candidates: " + result.size());
+        return result;
     }
 
-    @Override
+    private void addRoadCandidate(Set<Area> candidates, EntityID id) {
+        if (worldInfo.getEntity(id) instanceof Road road) candidates.add(road);
+    }
+
     @Nonnull
-    protected DoubleMatrix evaluate(@Nonnull ColumnIndexedDoubleMatrix m) {
+    @Override
+    protected DoubleMatrix evaluate(@Nonnull ColumnIndexedDoubleMatrix matrix) {
+        int rows = matrix.getRowNum();
+        DoubleMatrix firstLevel = DoubleMatrix.zeros(rows);
+        DoubleMatrix secondLevel = DoubleMatrix.zeros(rows);
+        DoubleMatrix thirdLevel = DoubleMatrix.zeros(rows);
+        DoubleMatrix firstLevelScore = DoubleMatrix.zeros(rows);
+        DoubleMatrix secondLevelScore = DoubleMatrix.zeros(rows);
+        DoubleMatrix thirdLevelScore = DoubleMatrix.zeros(rows);
+        DoubleMatrix othersScore = DoubleMatrix.zeros(rows);
+        DoubleMatrix finalScore = DoubleMatrix.zeros(rows);
 
-        final DoubleMatrix priorityOfStuckHuman = m.getColumn(CriterionEnum.priorityOfStuckHuman);
-        final DoubleMatrix isRefugeEntrance = m.getColumn(CriterionEnum.isRefugeEntrance);
-        final DoubleMatrix impassableRatio = m.getColumn(CriterionEnum.impassableRatio);
-        final DoubleMatrix atTargetPathPriority = m.getColumn(CriterionEnum.atTargetPathPriority);
-        final DoubleMatrix fbTargetPathPriority = m.getColumn(CriterionEnum.fbTargetPathPriority);
-        final DoubleMatrix buildingEntranceProximity = m.getColumn(CriterionEnum.buildingEntranceProximity);
-        final DoubleMatrix isBuildingEntrance = buildingEntranceProximity.ge(0.5);
-        // TODO isAreaOnCvsTargetPath
-        final DoubleMatrix stepsByPassCostToTarget = m.getColumn(CriterionEnum.stepsByPassCostToTarget);
-        final DoubleMatrix totalVisitCount = m.getColumn(CriterionEnum.totalLastVisitTime);
-        final DoubleMatrix pfCleanPathOverlapRatio = m.getColumn(CriterionEnum.pfCleanPathOverlapRatio);
-        final DoubleMatrix refugeEntranceProximity = m.getColumn(CriterionEnum.refugeEntranceProximity);
-        final DoubleMatrix blockRatio = m.getColumn(CriterionEnum.blockRatio);
-        final DoubleMatrix isInMyAssignedPartition = m.getColumn(CriterionEnum.isInMyAssignedPartition);
-        final DoubleMatrix blockTargetPriority = m.getColumn(CriterionEnum.blockTargetPriority);
-        final DoubleMatrix prevScore = m.getColumn(CriterionEnum.prevScore);
-        final DoubleMatrix isPrevFirstLevelTarget = prevScore.ge(5.0); // 是否为前一个周期第一层级目标
-        final DoubleMatrix isPrevSecondLevelTarget = prevScore.ge(3.0); // 是否为前一个周期第二层级目标
-        final DoubleMatrix isPrevThirdLevelTarget = prevScore.ge(1.0); // 是否为前一个周期第三层级目标
-        final DoubleMatrix isPrevOthersTarget = prevScore.gt(0.0); // 是否为前一个周期其他层级目标
-        final DoubleMatrix helpOuchCount = m.getColumn(CriterionEnum.helpOuchCount);
+        int travel = matrix.getColumnIndex(CriterionEnum.stepsByPassCostToTarget.toString());
+        int stuck = matrix.getColumnIndex(CriterionEnum.priorityOfStuckHuman.toString());
+        int refuge = matrix.getColumnIndex(CriterionEnum.isRefugeEntrance.toString());
+        int impassable = matrix.getColumnIndex(CriterionEnum.impassableRatio.toString());
+        int ambulancePath = matrix.getColumnIndex(CriterionEnum.atTargetPathPriority.toString());
+        int firePath = matrix.getColumnIndex(CriterionEnum.fbTargetPathPriority.toString());
+        int entrance = matrix.getColumnIndex(CriterionEnum.buildingEntranceProximity.toString());
+        int reported = matrix.getColumnIndex(CriterionEnum.blockTargetPriority.toString());
+        int assigned = matrix.getColumnIndex(CriterionEnum.isInMyAssignedPartition.toString());
+        int previous = matrix.getColumnIndex(CriterionEnum.prevScore.toString());
 
-        // 选出第一层最优先目标
-        // 1. 上面有被卡的人
-        // 2. 堵住（不知道，中心线被堵，完全被堵都算），而且是以下三种情况之一：
-        //     2.1. 是 refuge 入口
-        //     2.2. 是 at 的目标路径
-        //     2.3. 是 fb 的目标路径
-        final DoubleMatrix isFirstLevel = priorityOfStuckHuman.or(
-                impassableRatio.and(
-                        isRefugeEntrance.or(atTargetPathPriority).or(fbTargetPathPriority)));
+        Range travelRange = new Range(matrix, CriterionEnum.stepsByPassCostToTarget, travel);
+        Range stuckRange = new Range(matrix, CriterionEnum.priorityOfStuckHuman, travel);
+        Range refugeRange = new Range(matrix, CriterionEnum.isRefugeEntrance, travel);
+        Range overlapRange = new Range(matrix, CriterionEnum.pfCleanPathOverlapRatio, travel);
+        Range reportRange = new Range(matrix, CriterionEnum.blockTargetPriority, travel);
+        Range blockageRange = new Range(matrix, CriterionEnum.blockRatio, travel);
+        Range helpRange = new Range(matrix, CriterionEnum.helpOuchCount, travel);
+        Range visitRange = new Range(matrix, CriterionEnum.totalLastVisitTime, travel);
+        Range refugeProximityRange = new Range(matrix, CriterionEnum.refugeEntranceProximity, travel);
 
-        // 第一层中目标排序：
-        // 1. 通行代价越小越好
-        // 2. 上面的人越重要越好
-        // 3. 和别的 pf 清理路径重合越少越好
-        final DoubleMatrix firstLevelScore = isFirstLevel
-                .mul(linearMinMaxNormalization(maxPositivization(stepsByPassCostToTarget))
-                        .mul(params.getDouble("1stw-stepsByPassCostToTarget"))
-                        .add(linearMinMaxNormalization(priorityOfStuckHuman)
-                                .mul(params.getDouble("1stw-priorityOfStuckHuman")))
-                        .add(linearMinMaxNormalization(maxPositivization(pfCleanPathOverlapRatio))
-                                .mul(params.getDouble("1stw-pfCleanPathOverlapRatio")))
-                        .add(linearMinMaxNormalization(isRefugeEntrance))
-                        .mul(params.getDouble("1stw-RefugeEntrance"))
-                        .add(5.0) // 保证第一层的目标比其他目标得分高
-                        .add(isPrevFirstLevelTarget)); // 保证其得分比其他同层级目标得分高，以防止反复换目标
+        // Each weight applies to its own factor, and the weighted average fits within its priority band.
+        Level first = new Level(5, List.of(
+                feature(travelRange, true, "1stw-stepsByPassCostToTarget"),
+                feature(stuckRange, false, "1stw-priorityOfStuckHuman"),
+                feature(refugeRange, false, "1stw-RefugeEntrance"),
+                feature(overlapRange, true, "1stw-pfCleanPathOverlapRatio")));
+        Level second = new Level(3, List.of(
+                feature(travelRange, true, "2stw-stepsByPassCostToTarget"),
+                feature(reportRange, false, "2stw-blockTargetPriority"),
+                feature(blockageRange, false, "2stw-blockRatio")));
+        Level third = new Level(1, List.of(
+                feature(travelRange, true, "3stw-stepsByPassCostToTarget"),
+                feature(helpRange, false, "3stw-helpOuchCount")));
+        Level others = new Level(0, List.of(
+                feature(refugeProximityRange, false, "4stw-refugeEntranceProximity"),
+                feature(visitRange, false, "4stw-totalVisitCount"),
+                feature(blockageRange, false, "4stw-blockRatio"),
+                feature(helpRange, false, "4stw-helpOuchCount")));
 
-        // 选出第二层次优目标
-        final DoubleMatrix isSecondLevel = isFirstLevel.not() // 如果不是第一层
-                .and(impassableRatio) // 如果堵住了
-                .and(blockTargetPriority) // 而且是妨碍其他智能体的 area
-                .and(blockRatio);         //如果
-        // 第二层中目标排序
-        // 1. 通行代价越小越好
-        // 2. 越妨碍其他智能体，越优先
-        final DoubleMatrix secondLevelScore = isSecondLevel
-                .mul(linearMinMaxNormalization(maxPositivization(stepsByPassCostToTarget))
-                        .mul(params.getDouble("2stw-stepsByPassCostToTarget"))
-                        .add(linearMinMaxNormalization(blockTargetPriority)
-                                .mul(params.getDouble("2stw-blockTargetPriority")))
-                        .add(linearMinMaxNormalization(blockRatio))
-                        .mul(params.getDouble("2stw-blockRatio"))
-                        .add(3.0) // 保证第二层的目标比除第一层外其他目标得分高
-                        .add(isPrevSecondLevelTarget)); // 保证其得分比其他同层级目标得分高，以防止反复换目标
+        for (int row = 0; row < rows; row++) {
+            if (!PathToTargetCriterion.isReachableCost(matrix.get(row, travel))) {
+                finalScore.put(row, -1);
+                continue;
+            }
+            double previousScore = matrix.get(row, previous);
+            boolean blocked = matrix.get(row, impassable) > 0;
+            double score;
+            if (matrix.get(row, stuck) > 0 || blocked && (matrix.get(row, refuge) > 0
+                    || matrix.get(row, ambulancePath) > 0 || matrix.get(row, firePath) > 0)) {
+                score = first.score(matrix, row, previousScore, 1);
+                firstLevel.put(row, 1);
+                firstLevelScore.put(row, score);
+            } else if (blocked && matrix.get(row, reported) > 0) {
+                score = second.score(matrix, row, previousScore, 1);
+                secondLevel.put(row, 1);
+                secondLevelScore.put(row, score);
+            } else if (blocked && matrix.get(row, entrance) >= 0.5) {
+                score = third.score(matrix, row, previousScore, 1);
+                thirdLevel.put(row, 1);
+                thirdLevelScore.put(row, score);
+            } else {
+                double sectorPreference = matrix.get(row, assigned) > 0 ? 1 : 0.1;
+                score = others.score(matrix, row, previousScore, sectorPreference);
+                othersScore.put(row, score);
+            }
+            finalScore.put(row, score);
+        }
 
-        // 选出第三层目标
-        final DoubleMatrix isThirdLevel = isFirstLevel.not() // 不是第一层
-                .and(isSecondLevel.not()) // 也不是第二层
-                .and(impassableRatio) // 堵住的
-                .and(isBuildingEntrance); // 建筑入口
-
-        // 第三层中目标排序
-        // 1. 通行代价越小越好
-        // 2. helpOuchCount 越大越好
-        final DoubleMatrix thirdLevelScore = isThirdLevel
-                .mul(linearMinMaxNormalization(maxPositivization(stepsByPassCostToTarget))
-                        .mul(params.getDouble("3stw-stepsByPassCostToTarget"))
-                        .add(linearMinMaxNormalization(helpOuchCount)
-                                .mul(params.getDouble("3stw-helpOuchCount")))
-                        .add(1.0) // 保证第三层的目标比除第一、二层外其他目标得分高
-                        .add(isPrevThirdLevelTarget));
-
-        // 剩下的目标中，选出在我被分配到的分区中的排序：（警察哪里都去得，因此直接排除我所在分区中的）
-        // 1. 越接近 refuge 的入口越好
-        // 2. 越是我没去过的地方越好
-        // 3. 一路上能清理的障碍越多越好（堵塞程度越大越好）
-        // 4. 在我分派到的分区上的优先
-        // 5. helpOuchCount 越大越好
-        final DoubleMatrix othersScore = isFirstLevel.not()
-                .and(isSecondLevel.not())
-                .and(isThirdLevel.not())
-                .mul(linearMinMaxNormalization(refugeEntranceProximity)
-                        .mul(params.getDouble("4stw-refugeEntranceProximity"))
-                        .add(linearMinMaxNormalization(maxPositivization(totalVisitCount))
-                                .mul(params.getDouble("4stw-totalVisitCount")))
-                        .add(linearMinMaxNormalization(blockRatio)
-                                .mul(params.getDouble("4stw-blockRatio")))
-                        .add(linearMinMaxNormalization(helpOuchCount)
-                                .mul(params.getDouble("4stw-helpOuchCount")))
-                        .mul(isInMyAssignedPartition.add(isInMyAssignedPartition.not().mul(0.1))) // 不在我目标分区中的值 *0.1
-                        .add(isPrevOthersTarget)); // 保证其得分比其他同层级目标得分高，以防止反复换目标
-
-        final DoubleMatrix finalScore = firstLevelScore.add(secondLevelScore).add(thirdLevelScore).add(othersScore);
-
-        m.addColumn("isFirstLevel", isFirstLevel);
-        m.addColumn("isSecondLevel", isSecondLevel);
-        m.addColumn("isThirdLevel", isThirdLevel);
-        m.addColumn("firstLevelScore", firstLevelScore);
-        m.addColumn("secondLevelScore", secondLevelScore);
-        m.addColumn("thirdLevelScore", thirdLevelScore);
-        m.addColumn("othersScore", othersScore);
-        m.addColumn("finalScore", finalScore);
-
+        matrix.addColumn("isFirstLevel", firstLevel);
+        matrix.addColumn("isSecondLevel", secondLevel);
+        matrix.addColumn("isThirdLevel", thirdLevel);
+        matrix.addColumn("firstLevelScore", firstLevelScore);
+        matrix.addColumn("secondLevelScore", secondLevelScore);
+        matrix.addColumn("thirdLevelScore", thirdLevelScore);
+        matrix.addColumn("othersScore", othersScore);
+        matrix.addColumn("finalScore", finalScore);
         return finalScore;
+    }
+
+    private Feature feature(Range range, boolean preferSmaller, String weightKey) {
+        return new Feature(range, preferSmaller, params.getDouble(weightKey));
+    }
+
+    private static final class Range {
+        private final int column;
+        private final double min;
+        private final double max;
+
+        Range(ColumnIndexedDoubleMatrix matrix, CriterionEnum criterion, int travelColumn) {
+            column = matrix.getColumnIndex(criterion.toString());
+            double lowest = Double.POSITIVE_INFINITY;
+            double highest = Double.NEGATIVE_INFINITY;
+            for (int row = 0; row < matrix.getRowNum(); row++) {
+                if (!PathToTargetCriterion.isReachableCost(matrix.get(row, travelColumn))) continue;
+                double value = matrix.get(row, column);
+                lowest = Math.min(lowest, value);
+                highest = Math.max(highest, value);
+            }
+            min = lowest;
+            max = highest;
+        }
+
+        double normalized(ColumnIndexedDoubleMatrix matrix, int row, boolean preferSmaller) {
+            if (min >= max) return 0;
+            double value = matrix.get(row, column);
+            return preferSmaller ? (max - value) / (max - min) : (value - min) / (max - min);
+        }
+    }
+
+    private record Feature(Range range, boolean preferSmaller, double weight) {
+        double weightedValue(ColumnIndexedDoubleMatrix matrix, int row) {
+            return range.normalized(matrix, row, preferSmaller) * weight;
+        }
+    }
+
+    private record Level(double base, List<Feature> features, double totalWeight) {
+        Level(double base, List<Feature> features) {
+            this(base, features, features.stream().mapToDouble(Feature::weight).sum());
+        }
+
+        double score(ColumnIndexedDoubleMatrix matrix, int row, double previousScore, double sectorPreference) {
+            double total = 0;
+            for (Feature feature : features) total += feature.weightedValue(matrix, row);
+            // A previous task gets a small nudge only while it stays in the same priority band.
+            double bonus = previousScore > 0 && previousScore >= base && previousScore < base + 1
+                    ? CONTINUE_BONUS : 0;
+            double quality = totalWeight > 0 ? total / totalWeight : 0;
+            return base + QUALITY_WEIGHT * quality * sectorPreference + bonus;
+        }
     }
 }

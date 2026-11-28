@@ -2,14 +2,13 @@ package hfutinvincible.tool.executor;
 
 import adf.core.agent.action.Action;
 import adf.core.agent.action.common.ActionMove;
+import adf.core.agent.action.common.ActionRest;
 import adf.core.agent.action.police.ActionClear;
 import adf.core.agent.info.AgentInfo;
 import adf.core.agent.info.ScenarioInfo;
 import adf.core.agent.info.WorldInfo;
 import adf.core.agent.precompute.PrecomputeData;
-import hfutinvincible.Tuple;
 import hfutinvincible.Tuple2;
-import hfutinvincible.Tuple3;
 import hfutinvincible.anno.After;
 import hfutinvincible.anno.AgentType;
 import hfutinvincible.anno.Autowired;
@@ -20,24 +19,19 @@ import hfutinvincible.tool.*;
 import hfutinvincible.tool.area.ToJts;
 import hfutinvincible.tool.edge.AreaPassableTool;
 import hfutinvincible.tool.edge.HFUTEdge;
-import hfutinvincible.tool.human.AgentTargetAreaTool;
 import hfutinvincible.tool.human.HumanPositionTool;
 import hfutinvincible.tool.human.StuckInfoTool;
 import hfutinvincible.tool.mediator.PfMediator;
 import hfutinvincible.tool.misc.HFUTGeometryTool;
-import hfutinvincible.tool.misc.MeasureLengthTool;
 import hfutinvincible.tool.misc.OptionsTool;
 import hfutinvincible.tool.path.Path;
 import hfutinvincible.tool.path.PathUtilTool;
 import hfutinvincible.tool.path.SearchPathTool;
 import hfutinvincible.tool.targetprovider.PfTargetProvider;
 import org.apache.log4j.Logger;
-import org.locationtech.jts.algorithm.Angle;
 import org.locationtech.jts.geom.*;
 import org.locationtech.jts.geom.util.GeometryFixer;
 import org.locationtech.jts.operation.buffer.BufferParameters;
-import rescuecore2.misc.geometry.Line2D;
-import rescuecore2.misc.geometry.Point2D;
 import rescuecore2.misc.geometry.Vector2D;
 import rescuecore2.standard.entities.*;
 import rescuecore2.worldmodel.EntityID;
@@ -45,14 +39,11 @@ import rescuecore2.worldmodel.EntityID;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.util.*;
-import java.util.List;
-import java.util.concurrent.ThreadLocalRandom;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.locationtech.jts.algorithm.Angle.angle;
+import static org.locationtech.jts.algorithm.Angle.angleBetween;
 import static org.locationtech.jts.algorithm.Angle.normalizePositive;
-import static org.locationtech.jts.algorithm.Angle.*;
 
 ///////////////// Debugger Doc //////////////////
 // 1. 蓝色箭头画出动作
@@ -76,10 +67,68 @@ public class PfExecutor implements LifeCycle {
     private Area prevTarget;
     private double prevDistanceToGuideCoord;
 
-    // 记录所选引导点未投影前的障碍物顶点位置
-    private Coordinate blokageGuideCoord = null;
     // 记录我连续有几个周期在清理障碍
     private int timeMeClear = 0;
+    private final Map<EntityID, Integer> deferredTargets = new HashMap<>();
+    private Route previousRoute;
+    private Double previousScore;
+    private int nextReviewCycle = -1;
+    private int decisionCycle = -1;
+
+    private enum TargetResult { SELECTED, NO_ACTION, DEFERRED }
+
+    private record Route(List<Area> areas, int searchedAt, long revision) {}
+    private record Guide(Coordinate point, Vector2D direction, Coordinate obstacleVertex) {}
+
+    static final class RouteBudget {
+        private int remainingSearches;
+        private final int maxExpansions;
+        private final long thinkDeadline;
+        private long remainingNanos;
+
+        RouteBudget(int maxSearches, int maxExpansions, long thinkDeadline, long searchNanos) {
+            this.remainingSearches = maxSearches;
+            this.maxExpansions = maxExpansions;
+            this.thinkDeadline = thinkDeadline;
+            this.remainingNanos = searchNanos;
+        }
+
+        boolean hasTime() {
+            return remainingNanos > 0 && System.nanoTime() < thinkDeadline;
+        }
+
+        boolean trySearch() {
+            if (remainingSearches <= 0 || !hasTime()) return false;
+            remainingSearches--;
+            return true;
+        }
+    }
+
+    private final class Scene {
+        private final Area here = humanPositionTool.getMyPositionArea();
+        private final Coordinate position = new CoordinateXY(agentInfo.getX(), agentInfo.getY());
+        private final Set<EntityID> observed = worldInfo.getChanged().getChangedEntities();
+        private final List<Human> stuck = stuckInfoTool.getStuckHumanIds(OptionsTool.IGNORE_STUCK_HUMAN_AFTER)
+                .filter(observed::contains)
+                .map(worldInfo::getEntity)
+                .filter(Human.class::isInstance)
+                .map(Human.class::cast)
+                .filter(human -> !(human instanceof PoliceForce) && human.isXDefined() && human.isYDefined()
+                        && (!human.isHPDefined() || human.getHP() > 0))
+                .toList();
+        private Geometry blockades;
+
+        private Geometry blockades() {
+            if (blockades == null) {
+                Geometry[] visibleBlockades = observed.stream()
+                        .map(areaPassableTool::getBlockadePolygonOf)
+                        .filter(Objects::nonNull)
+                        .toArray(Geometry[]::new);
+                blockades = GF.createGeometryCollection(visibleBlockades).union();
+            }
+            return blockades;
+        }
+    }
 
     @Autowired
     Logger logger;
@@ -92,13 +141,10 @@ public class PfExecutor implements LifeCycle {
     ScenarioInfo scenarioInfo;
 
     // Tools
-    // Tools
     @Autowired
     SearchPathTool searchPathTool;
     @Autowired
     StuckInfoTool stuckInfoTool;
-    @Autowired
-    AgentTargetAreaTool agentTargetAreaTool;
     @Autowired
     HumanPositionTool humanPositionTool;
     @Autowired
@@ -111,11 +157,6 @@ public class PfExecutor implements LifeCycle {
     PfMediator pfMediator;
     @Autowired
     UnavailableTargetTool unavailableTargetTool;
-    @Autowired
-    AgentRestTool agentRestTool;
-    @Autowired
-    MeasureLengthTool measureLengthTool;
-
     private final Params params = new Params(getClass().getSimpleName());
 
     @Override
@@ -133,102 +174,139 @@ public class PfExecutor implements LifeCycle {
     }
 
     @Override
-    @After({ "AgentRestTool","PfStuckEscapeTool"})
+    @After({"AgentRestTool", "PfStuckEscapeTool"})
     public void calc(CalcContext context) {
-        // 每次 calc 先将 calcTargetOrNot 设为 false，之后如果调用了 targetProvider 再设为 true
+        int now = agentInfo.getTime();
+        if (now < scenarioInfo.getKernelAgentsIgnoreuntil()) return;
+        decisionCycle = now;
+        context.clear();
+        deferredTargets.values().removeIf(until -> until <= now);
         Debugger.withDebugData(agentInfo, debugData -> {
             debugData.calcTargetOrNot = false;
+            debugData.targetPath = null;
+            debugData.guideCoord = null;
+            debugData.guideVector = null;
         });
-        if (agentInfo.getTime() < scenarioInfo.getKernelAgentsIgnoreuntil()) {
+        Scene scene = new Scene();
+        if (rescueNearby(scene, context)) {
+            resetTask();
+            isPrevSaveHuman = true;
             return;
         }
-        logger.info("------------------This is the" + agentInfo.getTime() + "time Pf Move------------------");
-        boolean continuePrev = false;
-        if (prevTarget != null) {
-            getAction(prevTarget, context); // 而且能从前一个目标中提取出动作
-            if (context.getResultAction() != null) {
-                if (!pfMediator.isAllowed(prevTarget)) { // 竞争失败
-                    logger.info("Someone better suited to this target than me. give up.");
-                } else
-                    continuePrev = true;
-            } else {
-                prevTarget = null;
+        int thinkLimit = scenarioInfo.getRawConfig().getIntValue("kernel.agents.think-time", 1000);
+        long remainingMillis = Math.max(0, thinkLimit - agentInfo.getThinkTimeMillis() - 5);
+        RouteBudget budget = new RouteBudget(
+                Math.max(1, params.getInt("maxRouteSearchesPerCycle", 6)),
+                Math.max(1, params.getInt("maxRouteExpansions", 6000)),
+                System.nanoTime() + remainingMillis * 1_000_000L,
+                Math.max(1, params.getInt("routePlanningMillis", 60)) * 1_000_000L);
+
+        Area prior = prevTarget;
+        boolean holdPrior = prior != null && now < nextReviewCycle;
+        if (holdPrior && canTry(prior) && chooseTarget(scene, prior, previousScore, budget, context)) {
+            return;
+        }
+        var sortedTargetsAndScores = targetProvider.getSortedCandidatesAndScores();
+        Debugger.withDebugData(agentInfo, debugData -> {
+            debugData.sortedTargetsAndScores = sortedTargetsAndScores;
+            debugData.calcTargetOrNot = true;
+        });
+        for (var candidate : sortedTargetsAndScores) {
+            if (!budget.hasTime() || budget.remainingSearches == 0) break;
+            Area target = candidate.e0;
+            if (candidate.e1 < 0 || (holdPrior && target.equals(prior)) || !canTry(target)) continue;
+            if (chooseTarget(scene, target, candidate.e1, budget, context)) {
+                nextReviewCycle = now + 3;
+                return;
             }
         }
+        resetTask();
+    }
 
-        // 获取排序好后的候选
-        if (!continuePrev) {
-            var sortedTargetsAndScores = targetProvider.getSortedCandidatesAndScores();
-            Debugger.withDebugData(agentInfo, debugData -> {
-                debugData.sortedTargetsAndScores = sortedTargetsAndScores;
-                debugData.calcTargetOrNot = true;
-            });
-            // 按由好到坏的顺序，尝试从候选 area 中提取动作，返回第一个非空动作
-            for (var t : sortedTargetsAndScores) {
-                Area target = t.e0;
-                double score = t.e1;
-                context.clear();
-                if (!pfMediator.isAllowed(target)) { // 竞争失败
-                    logger.info("Someone better suited to this target than me. give up.");
-                    continue;
-                }
+    private boolean canTry(Area target) {
+        return !deferredTargets.containsKey(target.getID())
+                && !unavailableTargetTool.isUnavailable(target.getID(), UnavailableType.pfNoAction)
+                && pfMediator.isAllowed(target);
+    }
 
-                context.setResultTarget(target);
-                logger.info("my dis to target is " +  measureLengthTool.getManhattanLength(agentInfo.getID(),target.getID()));
-                context.setResultScore(score);
-                getAction(target, context);
-                if (context.getResultAction() != null) { // 计算出有效动作
-                    logger.info(agentInfo.getTime()+"-------------------------------------------------");
-                    break;
-                } else {
-                    unavailableTargetTool.setUnavailableAndWait(
-                            target.getID(),
-                            UnavailableType.pfNoAction,
-                            params.getInt("waitAll"),
-                            true);
-                    logger.info("Cannot extract an action to do target " + target);
-                }
-            }
+    private boolean chooseTarget(Scene scene, Area target, Double score, RouteBudget budget, CalcContext context) {
+        TargetResult result = tryTarget(scene, target, budget, context);
+        if (result == TargetResult.SELECTED) {
+            context.setResultTarget(target);
+            context.setResultScore(score);
+            prevTarget = target;
+            previousScore = score;
+            isPrevSaveHuman = false;
+            return true;
         }
+        context.clear();
+        if (result == TargetResult.NO_ACTION) {
+            unavailableTargetTool.setUnavailableAndWait(
+                    target.getID(), UnavailableType.pfNoAction, params.getInt("waitAll"), true);
+        }
+        return false;
     }
 
     @Override
     public void afterCalc(CalcContext context) {
-        if (context.getTarget() != null)
-            this.prevTarget = context.getTarget();
-        logger.info("prevTarget: " + prevTarget);
-        logger.info("---------------------Time" + agentInfo.getTime() + " pf action end--------------------\n");
+        // Rest or escape can finish the turn before this tool gets its turn.
+        if (decisionCycle != agentInfo.getTime() || context.getResultAction() instanceof ActionRest) resetTask();
     }
 
-    @Nonnull
-    private List<LineSegment> getCheckLines(final @Nonnull List<HFUTEdge> edgePath) {
-        assert edgePath.size() > 1;
+    private void resetTask() {
+        prevTarget = null;
+        previousRoute = null;
+        previousScore = null;
+        nextReviewCycle = -1;
+        resetGuide();
+        isPrevSaveHuman = false;
+    }
 
-        List<LineSegment> checkLineList = new ArrayList<>();
-        Iterator<HFUTEdge> iter1 = edgePath.listIterator();
-        Iterator<HFUTEdge> iter2 = edgePath.listIterator(1);
-        while (iter2.hasNext()) {
-            HFUTEdge e1 = iter1.next();
-            HFUTEdge e2 = iter2.next();
-            Coordinate c1 = HFUTGeometryTool.getMidPointCoordinate(e1);
-            Coordinate c2 = HFUTGeometryTool.getMidPointCoordinate(e2);
-            LineSegment ls = new LineSegment(c1, c2);
-            checkLineList.add(ls);
+    private void resetGuide() {
+        prevGuideCoord = null;
+        prevDistanceToGuideCoord = 0;
+        timeMeClear = 0;
+    }
+
+    private boolean rescueNearby(Scene scene, CalcContext context) {
+        if (scene.stuck.isEmpty()) return false;
+        List<Human> close = scene.stuck.stream()
+                .filter(human -> scene.position.distance(new CoordinateXY(human.getX(), human.getY()))
+                        < OptionsTool.REPAIR_REACHABLE_THRESHOLD)
+                .toList();
+        if (!close.isEmpty()) {
+            Human closest = closestHuman(scene.position, close);
+            double angle = normalizePositive(Math.atan2(
+                    closest.getY() - scene.position.y, closest.getX() - scene.position.x));
+            context.setResultAction(getActionToRescueStuckHumanWithinMyRepairDistance(
+                    scene.position, close, angle, scene.blockades()));
+            Area affectedArea = humanPositionTool.getPositionArea(closest.getID());
+            context.setResultTarget(affectedArea == null ? scene.here : affectedArea);
+            return true;
         }
+        List<Human> sameArea = scene.stuck.stream()
+                .filter(human -> scene.here.getID().equals(humanPositionTool.getPositionAreaId(human.getID())))
+                .toList();
+        if (sameArea.isEmpty()) return false;
+        Human closest = closestHuman(scene.position, sameArea);
+        Action action = getActionToApproachStuckHuman(scene.here, scene.position, closest, scene.blockades());
+        context.setResultAction(action);
+        context.setResultTarget(scene.here);
+        if (action instanceof ActionMove move) context.setTargetPath(move.getPath());
+        return true;
+    }
 
-        return checkLineList;
+    private static Human closestHuman(Coordinate position, List<Human> humans) {
+        return humans.stream()
+                .min(Comparator.<Human>comparingDouble(human ->
+                        Math.hypot(human.getX() - position.x, human.getY() - position.y))
+                        .thenComparingInt(human -> human.getID().getValue()))
+                .orElseThrow();
     }
 
     @Nonnull
     private Geometry getCheckPolygon(
-            final @Nonnull Area area,
-            final @Nonnull LineSegment checkLine) {
-        return this.getCheckPolygon(area, checkLine, OptionsTool.PF_CHECK_RADIUS);
-    }
-
-    @Nonnull
-    private Geometry getCheckPolygon(
-            final @Nonnull Area area,
+            final @Nonnull Geometry areaPolygon,
             final @Nonnull LineSegment checkLine,
             final double offset) {
 
@@ -236,19 +314,17 @@ public class PfExecutor implements LifeCycle {
         Geometry rawCheckPolygon = ls.buffer(offset, 1, BufferParameters.CAP_FLAT);
 
         // 计算裁剪后的检测区域
-        Geometry areaPolygon = ToJts.fromRcrsArea(area);
         Geometry croppedCheckPolygon;
         try {
             croppedCheckPolygon = rawCheckPolygon.intersection(areaPolygon);
         } catch (TopologyException e) { // 如果出现 TopologyException，则修复后再次尝试
-            areaPolygon = GeometryFixer.fix(areaPolygon);
-            croppedCheckPolygon = rawCheckPolygon.intersection(areaPolygon);
+            croppedCheckPolygon = rawCheckPolygon.intersection(GeometryFixer.fix(areaPolygon));
         }
         return croppedCheckPolygon;
     }
 
     @Nullable
-    private Tuple2<Coordinate, Vector2D> getGuideCoordAndGuideVector(
+    private Guide getGuide(
             final @Nonnull Area area,
             final @Nonnull Coordinate meCoord,
             final @Nonnull LineSegment checkLine,
@@ -258,13 +334,14 @@ public class PfExecutor implements LifeCycle {
             return null;
 
         Geometry _blockadePolygon = blockadePolygon.buffer(20, 1);
+        Geometry areaPolygon = ToJts.fromRcrsArea(area);
 
         // 防止因为检测多边形过大导致警察在一条不需要清理的路径上清理，浪费警力
         int shrink = 0;// 检查多边形的缩小值
         Geometry intersectedBlockades = null;
         Geometry checkPolygon = null;
         while (true) {
-            checkPolygon = getCheckPolygon(area, checkLine, OptionsTool.PF_CHECK_RADIUS - shrink);
+            checkPolygon = getCheckPolygon(areaPolygon, checkLine, OptionsTool.PF_CHECK_RADIUS - shrink);
 
             try {
                 intersectedBlockades = _blockadePolygon.intersection(checkPolygon);
@@ -295,6 +372,7 @@ public class PfExecutor implements LifeCycle {
         Coordinate[] blockadeCoordinates = intersectedBlockades.getCoordinates();
         // 找出离我最 “近” 的一个障碍物顶点作为 guideCoord
         Coordinate guideCoord = null;
+        Coordinate blockadeVertex = null;
         double minProjFactor = Double.MAX_VALUE;
         double meProjFactor = checkLine.projectionFactor(meCoord);
         boolean allBack = true;
@@ -306,7 +384,7 @@ public class PfExecutor implements LifeCycle {
                 guideCoord = checkLine.project(c);
                 minProjFactor = projFactor;
 
-                blokageGuideCoord = c;
+                blockadeVertex = c;
             }
         }
         // 如果障碍物全在身后，则检测下一块
@@ -320,7 +398,7 @@ public class PfExecutor implements LifeCycle {
                 .normalised()
                 .scale(OptionsTool.REPAIR_DISTANCE);
 
-        return Tuple2.of(guideCoord, guideVector);
+        return new Guide(guideCoord, guideVector, blockadeVertex);
     }
 
     @Nonnull
@@ -388,9 +466,8 @@ public class PfExecutor implements LifeCycle {
      */
     @Nonnull
     private ActionClear getActionToRescueStuckHumanWithinMyRepairDistance(
-            final @Nonnull Area myPosArea,
             final @Nonnull Coordinate myCoord,
-            final @Nonnull Set<Human> humansToRescue,
+            final @Nonnull List<Human> humansToRescue,
             final double pathAngle,
             final @Nonnull Geometry blockadePolygon) {
         // 获得所有事件
@@ -496,18 +573,11 @@ public class PfExecutor implements LifeCycle {
      * @implNote 目前是直接选一个人，然后移动到他旁边。
      */
     @Nonnull
-    private Action getActionToGetClostToStuckHumansInMyAreaButOutOfMyRepairDistance(
+    private Action getActionToApproachStuckHuman(
             final @Nonnull Area myPosArea,
             final @Nonnull Coordinate myCoord,
-            final @Nonnull Set<Human> humansToRescue,
+            final @Nonnull Human closestHuman,
             final @Nonnull Geometry blockadePolygon) {
-        // 找出据离我最近的
-        Human closestHuman = humansToRescue.stream()
-                .min(Comparator.comparingDouble(human -> {
-                    Coordinate humanCoord = new CoordinateXY(human.getX(), human.getY());
-                    return myCoord.distance(humanCoord);
-                }))
-                .orElseThrow();
         Coordinate closestHumanCoord = new CoordinateXY(closestHuman.getX(), closestHuman.getY());
         Coordinate firstStuckCoord = areaPassableTool.getFirstStuckCoord(myCoord, closestHumanCoord, blockadePolygon);
         if (firstStuckCoord != null) { // 无法移动到 closestHuman
@@ -541,27 +611,49 @@ public class PfExecutor implements LifeCycle {
         return new ActionMove(List.of(myPosArea.getID()), closestHuman.getX(), closestHuman.getY());
     }
 
-    /**
-     * 计算清理路径
-     *
-     * @param myPosArea  我所在的 area
-     * @param targetArea 目标 area
-     * @return 一个 Tuple3，第一个元素为 area 路径，第二个元素为边路径，第三个元素为倾角列表。注意 area 路径长为 n，则边路径长为 n
-     *         + 1
-     */
-    @Nullable
-    private Tuple3<List<Area>, List<HFUTEdge>, List<Double>> getCleanPath(
-            final @Nonnull Area myPosArea,
-            final @Nonnull Area targetArea) {
-        Path x = searchPathTool.setFromAndTo(myPosArea, targetArea)
-                .ignoreBlockades()
-                .calc()
-                .getAreaPath();
-        if (x == null || x.isEmpty())
-            return null;
+    private TargetResult tryTarget(Scene scene, Area target, RouteBudget budget, CalcContext context) {
+        int now = agentInfo.getTime();
+        long revision = areaPassableTool.getCostRevision();
+        Route route = remainingRoute(scene.here, target, now, revision);
+        if (route == null) {
+            if (!budget.trySearch()) return TargetResult.DEFERRED;
+            long started = System.nanoTime();
+            long deadline = Math.min(budget.thinkDeadline, started + budget.remainingNanos);
+            Path path = searchPathTool.setFromAndTo(scene.here, target).ignoreBlockades()
+                    .calc(budget.maxExpansions, deadline).getAreaPath();
+            budget.remainingNanos -= System.nanoTime() - started;
+            if (searchPathTool.isBudgetExceeded()) {
+                deferredTargets.put(target.getID(), now + 2);
+                return TargetResult.DEFERRED;
+            }
+            if (path == null || path.isEmpty()) return TargetResult.NO_ACTION;
+            route = new Route(List.copyOf(path.getRoadList()), now, revision);
+        }
+        List<Area> areas = route.areas();
+        List<HFUTEdge> edges = getCleanEdges(scene.here, areas);
+        if (edges == null) return TargetResult.NO_ACTION;
+        if (!target.equals(prevTarget)) resetGuide();
+        getAction(scene, target, areas, edges, context);
+        if (context.getResultAction() == null) return TargetResult.NO_ACTION;
+        previousRoute = route;
+        Debugger.withDebugData(agentInfo, debugData -> debugData.targetPath = areas);
+        return TargetResult.SELECTED;
+    }
 
-        LinkedList<Area> areaPath = x.getRoadList();
-        List<EntityID> areaIdPath = x.getIDList();
+    @Nullable
+    private Route remainingRoute(Area here, Area target, int now, long revision) {
+        if (previousRoute == null || !target.equals(prevTarget) || previousRoute.revision() != revision
+                || now - previousRoute.searchedAt() > params.getInt("routeReuseSteps", 3)) return null;
+        List<Area> areas = previousRoute.areas();
+        int index = areas.lastIndexOf(here);
+        if (index < 0) return null;
+        if (index == 0) return previousRoute;
+        return new Route(List.copyOf(areas.subList(index, areas.size())), previousRoute.searchedAt(), revision);
+    }
+
+    /** Build one check line per area using an entry and an exit edge. */
+    @Nullable
+    private List<HFUTEdge> getCleanEdges(Area myPosArea, List<Area> areaPath) {
         LinkedList<HFUTEdge> edgePath = pathUtilTool.areaPath2edgePath(areaPath);
 
         // 尝试找出我经过的前一个 area，以得到准确的出发边信息
@@ -578,19 +670,14 @@ public class PfExecutor implements LifeCycle {
             }
         }
         Area prevHintArea = null;
-        if (prevPosAreaId != null && !areaIdPath.contains(prevPosAreaId)) { // 第二个条件防止走回头路
-            Area mePrevPosArea = (Area) worldInfo.getEntity(prevPosAreaId);
-            Area pathStartArea = areaPath.getFirst();
-            if (mePrevPosArea != null &&
-                    !areaPath.getFirst().equals(mePrevPosArea) &&
-                    pathStartArea.getEdgeTo(mePrevPosArea.getID()) != null) {
-                prevHintArea = mePrevPosArea;
-            }
+        if (prevPosAreaId != null && worldInfo.getEntity(prevPosAreaId) instanceof Area previous
+                && !areaPath.contains(previous) && myPosArea.getEdgeTo(prevPosAreaId) != null) {
+            prevHintArea = previous;
         }
 
         // 如果目标 area 不是 builiding，但是和一个 building 相邻，则目标应该为此 building
         // 以此计算得到准确的目标边信息
-        Area lastArea = areaPath.getLast();
+        Area lastArea = areaPath.get(areaPath.size() - 1);
         Area lastHintArea = null;
         if (!(lastArea instanceof Building)) {
             for (EntityID neighborId : lastArea.getNeighbours()) {
@@ -661,135 +748,42 @@ public class PfExecutor implements LifeCycle {
                 edgePath.addFirst(new HFUTEdge(otherEdge)); // 猜出来的是目标边
         }
 
-        List<Double> pathAngles = new ArrayList<>();
-        Iterator<HFUTEdge> iter1 = edgePath.listIterator();
-        Iterator<HFUTEdge> iter2 = edgePath.listIterator(1);
-        while (iter2.hasNext()) {
-            HFUTEdge e1 = iter1.next();
-            HFUTEdge e2 = iter2.next();
-            Coordinate midCoord1 = HFUTGeometryTool.getMidPointCoordinate(e1);
-            Coordinate midCoord2 = HFUTGeometryTool.getMidPointCoordinate(e2);
-            pathAngles.add(Angle.angle(midCoord1, midCoord2));
-        }
-
-        return Tuple3.of(areaPath, edgePath, pathAngles);
+        return List.copyOf(edgePath);
     }
 
-    private void getAction(
-            final @Nonnull Area targetArea,
-            @Nonnull CalcContext context) {
-        Area myPosArea = humanPositionTool.getMyPositionArea();
-        Coordinate myCoord = new CoordinateXY(agentInfo.getX(), agentInfo.getY());
-        Set<EntityID> changedEntities = worldInfo.getChanged().getChangedEntities();
-        Set<Human> stuckHumans = stuckInfoTool.getStuckHumanIds(OptionsTool.IGNORE_STUCK_HUMAN_AFTER)
-                .filter(changedEntities::contains)
-                .map(worldInfo::getEntity)
-                .filter(e -> e instanceof Human)
-                .filter(e -> !(e instanceof PoliceForce))
-                .map(Human.class::cast)
-                .filter(human -> human.isXDefined() && human.isYDefined()) // 之后要用到 x 和 y
-                .collect(Collectors.toUnmodifiableSet());
-
-        Tuple3<List<Area>, List<HFUTEdge>, List<Double>> xx = getCleanPath(myPosArea, targetArea);
-        if (xx == null)
-            return;
-        List<Area> areaPath = xx.get(0);
-        Debugger.withDebugData(agentInfo, debugData -> debugData.targetPath = areaPath);
-        if (areaPath.isEmpty())
-            return;
+    private void getAction(Scene scene, Area targetArea, List<Area> areaPath, List<HFUTEdge> edgePath,
+                           CalcContext context) {
+        Area myPosArea = scene.here;
+        Coordinate myCoord = scene.position;
         List<EntityID> areaIdPath = areaPath.stream().map(Area::getID).toList();
-        List<HFUTEdge> edgePath = xx.get(1);
-        List<Double> pathAngles = xx.get(2);
-
-        Geometry[] blockades = changedEntities.stream()
-                .map(areaPassableTool::getBlockadePolygonOf)
-                .filter(Objects::nonNull)
-                .toArray(Geometry[]::new);
-
-        GeometryCollection gc = GF.createGeometryCollection(blockades);
-        Geometry joinedBlockades = gc.union();
-
-        boolean _isPrevSaveHuman = isPrevSaveHuman;
-        isPrevSaveHuman = true;
-        // 1. 如果有在清理范围内的被卡的人
-        Set<Human> stuckHumansWithinMyRepairDistance = stuckHumans.stream()
-                .filter(human -> {
-                    Coordinate humanCoord = new CoordinateXY(human.getX(), human.getY());
-                    Geometry blockadePolygonOfHuman = areaPassableTool.getBlockadePolygonOf(Objects.requireNonNull(humanPositionTool.getPosition(human.getID())));
-                    return myCoord.distance(humanCoord) < OptionsTool.REPAIR_REACHABLE_THRESHOLD;
-                })
-                .collect(Collectors.toUnmodifiableSet());
-
-        if (!stuckHumansWithinMyRepairDistance.isEmpty()) {
-            logger.info("stuckHumansWithinMyRepairDistance=" + stuckHumansWithinMyRepairDistance + ", rescue them!");
-            double pathAngleOfMyArea = pathAngles.get(0);
-            ActionClear resultAction = getActionToRescueStuckHumanWithinMyRepairDistance(
-                    myPosArea, myCoord, stuckHumansWithinMyRepairDistance, pathAngleOfMyArea, joinedBlockades);
-            context.setResultAction(resultAction);
-            return;
-        }
-
-        // 2. 如果有在我所在 area 里，但不在我清理范围内的人
-        Set<Human> stuckHumansInMyAreaButOutOfMyRepairDistance = stuckHumans.stream()
-                .filter(human -> {
-                    EntityID humanId = human.getID();
-                    EntityID humanPosAreaId = humanPositionTool.getPositionAreaId(humanId);
-                    return myPosArea.getID().equals(humanPosAreaId);
-                })
-                .collect(Collectors.toUnmodifiableSet());
-
-        if (!stuckHumansInMyAreaButOutOfMyRepairDistance.isEmpty()) {
-            logger.info("stuckHumansInMyAreaButOutOfMyRepairDistance=" + stuckHumansInMyAreaButOutOfMyRepairDistance
-                    + ", rescue them!");
-            Action resultAction = getActionToGetClostToStuckHumansInMyAreaButOutOfMyRepairDistance(
-                    myPosArea, myCoord, stuckHumansInMyAreaButOutOfMyRepairDistance, joinedBlockades);
-            context.setResultAction(resultAction);
-            if (resultAction instanceof ActionMove am)
-                context.setTargetPath(am.getPath());
-            return;
-        }
-
-        isPrevSaveHuman = false;
-        // 3. 否则，计算出清理我所在 area 到 targetArea 之间的清理路径，并清理之
-        List<LineSegment> checkLines = getCheckLines(edgePath);
-        // 记录引导点所在Area
         Area guideArea = null;
-
-        Coordinate guideCoord = null;
-        Vector2D guideVector = null;
+        Guide guide = null;
         double totalCheckLength = 0.0;
+        Coordinate start = HFUTGeometryTool.getMidPointCoordinate(edgePath.get(0));
         int i;
         for (i = 0; i < areaPath.size(); i++) {
             Area area = areaPath.get(i);
-            logger.info("current area id: " + area.getID());
-            EntityID areaId = area.getID();
-            if (totalCheckLength > OptionsTool.MOVING_DISTANCE + OptionsTool.LOOKING_AHEAD_DISTANCE // 已经检查了足够远，超出了我的移动距离太多，则不继续检查
-                    || !changedEntities.contains(areaId) // 如果这个 area 超出了我的视野范围，则不继续检查，因为我对其上的障碍认知可能不是最新的
-            )
-                break;
-            LineSegment checkLine = checkLines.get(i);
-            logger.info("current checkLine: " + checkLine);
+            if (totalCheckLength > OptionsTool.MOVING_DISTANCE + OptionsTool.LOOKING_AHEAD_DISTANCE
+                    || !scene.observed.contains(area.getID())) break;
+            Coordinate end = HFUTGeometryTool.getMidPointCoordinate(edgePath.get(i + 1));
+            LineSegment checkLine = new LineSegment(start, end);
+            start = end;
             totalCheckLength += checkLine.getLength();
-            Geometry blockadePolygon = areaPassableTool.getBlockadePolygonOf(areaId);
-            // 尝试在第 i 个 area 上计算引导点和引导向量
-            Tuple x = getGuideCoordAndGuideVector(area, myCoord, checkLine, blockadePolygon);
-            if (x == null)
-                continue;
-            guideCoord = x.get(0);
-            guideVector = x.get(1);
-            guideArea = area;
-            logger.info("in " + i + " turn : guide point found: Coord: " + guideCoord + "; guideVector" + guideVector);
-            break;
+            guide = getGuide(area, myCoord, checkLine, areaPassableTool.getBlockadePolygonOf(area.getID()));
+            if (guide != null) {
+                guideArea = area;
+                break;
+            }
         }
 
         // 没有找到引导点
-        if (guideCoord == null) {
+        if (guide == null) {
             // 如果清理路径所有 area 都被检查一遍，也没找到引导点，则在我看来这条路已经清理干净了
             boolean isCleanedFromMyPerspect = i == areaPath.size();
             // 清理路径上，第几个 area 开始有人被卡
             int firstStuckHumanIndex = Integer.MAX_VALUE;
             Human firstStuckHuman = null;
-            for (Human stuckHuman : stuckHumans) {
+            for (Human stuckHuman : scene.stuck) {
                 EntityID stuckHumanId = stuckHuman.getID();
                 EntityID humanPosAreaId = humanPositionTool.getPositionAreaId(stuckHumanId);
                 if (humanPosAreaId == null)
@@ -825,7 +819,7 @@ public class PfExecutor implements LifeCycle {
                 // return;
                 HFUTEdge e = edgePath.get(1);
                 Coordinate checkCoord = HFUTGeometryTool.getMidPointCoordinate(e);
-                Coordinate firstStuckCoord = areaPassableTool.getFirstStuckCoord(myCoord, checkCoord, joinedBlockades);
+                Coordinate firstStuckCoord = areaPassableTool.getFirstStuckCoord(myCoord, checkCoord, scene.blockades());
                 if (firstStuckCoord == null) { // 没有交点，认为可以移动过去
                     logger.info("Move to targetArea " + targetArea + " directly, uncroppedPath=" + areaIdPath);
                     ActionMove resultAction = firstStuckHuman == null
@@ -839,7 +833,7 @@ public class PfExecutor implements LifeCycle {
                 double distanceToFirstStuckCoord = myCoord.distance(firstStuckCoord);
                 if (distanceToFirstStuckCoord < 1.0) {
                     double dx = checkCoord.x - myCoord.x;
-                    double dy = checkCoord.y - myCoord.x;
+                    double dy = checkCoord.y - myCoord.y;
                     Vector2D cleanVector = new Vector2D(dx, dy)
                             .normalised()
                             .scale(OptionsTool.REPAIR_DISTANCE);
@@ -870,6 +864,10 @@ public class PfExecutor implements LifeCycle {
             }
         }
 
+        Coordinate guideCoord = guide.point();
+        Vector2D guideVector = guide.direction();
+        Coordinate blockadeVertex = guide.obstacleVertex();
+
         // 找到了引导点
         // 前几个周期已经清理了前方大部分障碍物，但是刚好在检测多边形靠近智能体的两边还是存在障碍物时，这个引导点还是距离之前的引导点不会改变太多，导致一直在这个引导点清理障碍
         //----------------------------------------------------Debug--------------------------------------------------------------//
@@ -880,35 +878,27 @@ public class PfExecutor implements LifeCycle {
             debugData.guideVector = guideVectorDebug;
         });
         //------------------------------------------------------------------------------------------------------------------------//
-        Action preAction = agentInfo.getExecutedAction(-1);
-        // 记录上一次清理时的引导点
-        Coordinate preGuideCoord = null;
-        if(preAction instanceof ActionClear preActionClear){
-            preGuideCoord = new Coordinate(agentInfo.getX(), agentInfo.getY());
-            logger.info("preGuideCoord: " + preGuideCoord);
-        }else {
-            timeMeClear = 0;
-        }
+        boolean wasClearing = agentInfo.getExecutedAction(-1) instanceof ActionClear;
+        if (!wasClearing) timeMeClear = 0;
         // 在找寻这个引导点时，若上一周期已经在这个引导点相近处清理过,那么使用接触清理，目标障碍物为距离guideBlokageCoord最近的障碍(或者直接选取这个障碍物定点作为引导点，而不是在其在checkLine上的投影，但可能该智能体无法准确到达该点，而停留原地)
         // TODO 这时的判断条件需要考虑,而且警察在这种情况时，可能已经在原地待过好几个周期，可能在接触清理进行一半时，触发警察的避障策略，这个是否要改
         logger.info("timeMeClear: " + timeMeClear);
-        if(preGuideCoord != null && timeMeClear >= 3){
+        if (timeMeClear >= 3) {
             logger.info("开始接触清理···");
             Blockade nearestBlockade = null;
             double minDistance = Double.MAX_VALUE;
 
-            // 找到距离blokageGuideCoord最近的障碍物
-            Collection<Blockade> blockades1 = worldInfo.getBlockades(guideArea.getID());
-            for (Blockade blockade : blockades1) {
-                int[] blockadeApexes = blockade.getApexes();
-                Point2D point2D1 = new Point2D(blokageGuideCoord.getX(), blokageGuideCoord.getY());
-                List<Point2D> point2DS = HFUTGeometryTool.vertexArrayToPoints(blockadeApexes);
-                for (Point2D point2D2 : point2DS) {
-                    double distance = HFUTGeometryTool.getDistance(point2D1, point2D2);
-                    if(distance < minDistance){
-                        minDistance = distance;
-                        nearestBlockade = blockade;
-                    }
+            // Contact clear is only valid when the blockade's edge is within repair range.
+            Point myPoint = GF.createPoint(myCoord);
+            Point guidePoint = GF.createPoint(blockadeVertex);
+            for (Blockade blockade : worldInfo.getBlockades(guideArea.getID())) {
+                if (!blockade.isApexesDefined() || !blockade.isRepairCostDefined()) continue;
+                Polygon polygon = ToJts.fromRcrsBlockade(blockade);
+                if (polygon.getExteriorRing().distance(myPoint) >= OptionsTool.REPAIR_DISTANCE) continue;
+                double distance = polygon.getExteriorRing().distance(guidePoint);
+                if (distance < minDistance) {
+                    minDistance = distance;
+                    nearestBlockade = blockade;
                 }
             }
 
@@ -925,11 +915,11 @@ public class PfExecutor implements LifeCycle {
         double distanceToGuideCoord = guideCoord.distance(myCoord);
         // 已经足够接近引导点，开始清理
         if (distanceToGuideCoord < OptionsTool.CLOSE_ENOUGH_TO_GUIDE_POINT) {
-            if(agentInfo.getExecutedAction(-1) instanceof ActionClear ac){
+            if (wasClearing) {
                 timeMeClear += 1;
             }
 
-            logger.info("引导点对应障碍物顶点距离我： " + myCoord.distance(blokageGuideCoord));
+            logger.info("引导点对应障碍物顶点距离我： " + myCoord.distance(blockadeVertex));
 
             logger.info("Close enough to guidePoint (distance=" + distanceToGuideCoord + "), start clean...");
             Action resultAction = new ActionClear(agentInfo, guideVector);
@@ -947,7 +937,7 @@ public class PfExecutor implements LifeCycle {
             HFUTEdge e = edgePath.get(1);
             checkCoord = HFUTGeometryTool.getMidPointCoordinate(e);
         }
-        Coordinate firstStuckCoord = areaPassableTool.getFirstStuckCoord(myCoord, checkCoord, joinedBlockades);
+        Coordinate firstStuckCoord = areaPassableTool.getFirstStuckCoord(myCoord, checkCoord, scene.blockades());
         if (firstStuckCoord != null) { // 无法移动到 guideCoord
             logger.info("I cannot move to guideCoord");
             // 第一个卡住我的点在我的清理范围内
@@ -987,7 +977,7 @@ public class PfExecutor implements LifeCycle {
         // 判断是否复用上一周期的清理动作
         Coordinate _prevGuideCoord = prevGuideCoord;
         prevGuideCoord = guideCoord;
-        if (!_isPrevSaveHuman && params.getBoolean("repeatCleanEnabled") && _prevGuideCoord != null) {
+        if (!isPrevSaveHuman && params.getBoolean("repeatCleanEnabled") && _prevGuideCoord != null) {
             Coordinate endCoord = new CoordinateXY(guideCoord.x + guideVector.getX(),
                     guideCoord.y + guideVector.getY());
             double turnAngle = angleBetween(_prevGuideCoord, guideCoord, endCoord);
@@ -1018,66 +1008,11 @@ public class PfExecutor implements LifeCycle {
             && _prevGuideCoord.distance(guideCoord) < OptionsTool.SAME_POINT_THRESHOLD
             && (prevDistanceToGuideCoord - distanceToGuideCoord < OptionsTool.DOESNT_MOVE_TO_GUIDE_COORD || distanceToGuideCoord > prevDistanceToGuideCoord)) {
             logger.info("I am not moving to guideCoord, clean directly.");
-            Vector2D cleanVec = new Vector2D(guideCoord.x - myCoord.x, guideCoord.y - myCoord.y).scale(OptionsTool.REPAIR_DISTANCE);
+            Vector2D cleanVec = new Vector2D(guideCoord.x - myCoord.x, guideCoord.y - myCoord.y)
+                    .normalised().scale(OptionsTool.REPAIR_DISTANCE);
             ActionClear resultAction1 = new ActionClear(agentInfo, cleanVec);
             context.setResultAction(resultAction1);
-        }
-//        /* 如果当前周期是4的倍数则进行重新选择目标 */
-//        else if ( WhichActionToSelect % 4 == 0 && agentInfo.getExecutedAction(-1) instanceof ActionMove &&
-//                agentInfo.getExecutedAction(-2) instanceof ActionMove &&
-//                agentInfo.getExecutedAction(-3) instanceof ActionMove &&
-//                agentInfo .getExecutedAction(-4) instanceof ActionMove &&
-//                prevDistanceToGuideCoord !=0 && _prevGuideCoord != null
-//                && _prevGuideCoord.distance(guideCoord) < OptionsTool.SAME_POINT_THRESHOLD
-//                && (prevDistanceToGuideCoord - distanceToGuideCoord < OptionsTool.DOESNT_MOVE_TO_GUIDE_COORD || distanceToGuideCoord > prevDistanceToGuideCoord)){
-//            List<EntityID> neighbours = myPosArea.getNeighbours();
-//            logger.info("try to move to the neighbor area to get rid");
-//            for(EntityID areaId : neighbours){
-//               Collection<Blockade> blockadesTogetRid = worldInfo.getBlockades(areaId);
-//               Area area = (Area) worldInfo.getEntity(areaId);
-//               if(area instanceof Road && blockadesTogetRid.isEmpty()){
-//                   logger.debug("move to a neighbor area : " + area);
-//                   ArrayList<EntityID> path = new ArrayList<>();
-//                   path.add(myPosArea.getID());
-//                   path.add(areaId);
-//                   context.setResultAction(new ActionMove(path, area.getX(), area.getY()));
-//                   context.setResultTarget(prevTarget);
-//               } /* 如果我当前所在区域不满足上面的条件则选取一个随机的处于可通行矩阵中的点执行*/
-//               else {
-//                   List<EntityID> path =  ((ActionMove) agentInfo.getExecutedAction(-1)).getPath();
-//                   List<EntityID> subPath = path.subList(0, Math.min(path.size(), 2));
-//                   logger.debug("current path size: " + subPath.size());
-//                   // get target point
-//                   Geometry cfreePolygon = areaPassableTool.getCfreePolygonOf(subPath.get(1));
-//                   if (cfreePolygon != null) {
-//                       logger.debug("get a cfreepolygon from next area");
-//                       Geometry shunkCfreePolygon = cfreePolygon.buffer(-OptionsTool.AGENT_RADIUS);
-//                       if (shunkCfreePolygon != null){
-//                           Envelope envelope = cfreePolygon.getEnvelopeInternal();
-//                           double minX = envelope.getMinX();
-//                           double maxX = envelope.getMaxX();
-//                           double minY = envelope.getMinY();
-//                           double maxY = envelope.getMaxY();
-//                           int maxTryTime = params.getInt("maxTryTime");
-//                           while (--maxTryTime >= 0) { // 最大采样次数
-//                               // TODO 这里的envelope可能有问题，会出现 minX > maxX 的情况，例如（0.0；-1.0）
-//                               logger.info("minX, maxX: " + minX + "; " + maxX);
-//                               double randX = ThreadLocalRandom.current().nextDouble(minX, maxX);
-//                               double randY = ThreadLocalRandom.current().nextDouble(minY, maxY);
-//                               CoordinateXY escapePointCoord = new CoordinateXY(randX, randY);
-//                               logger.info("try to find a escape point");
-//                               if (shunkCfreePolygon.contains(GF.createPoint(escapePointCoord))) {
-//                                   ActionMove am = new ActionMove(subPath, (int) randX, (int) randY);
-//                                   logger.info("Found escape point " + escapePointCoord + ", try " + am);
-//                                   context.setResultAction(am);
-//                               }
-//                           }
-//                       }
-//                   }
-//               }
-//            }
-//        }
-            else {
+        } else {
             logger.info("Move to guideCoord. areaPath=" + areaPath + ", croppedPath=" + movePath);
             ActionMove resultAction = new ActionMove(movePath, (int) guideCoord.getX(), (int) guideCoord.getY());
             context.setResultAction(resultAction);

@@ -1,5 +1,6 @@
 package hfutinvincible.tool.executor;
 
+import adf.core.agent.action.ambulance.ActionUnload;
 import adf.core.agent.action.common.ActionMove;
 import adf.core.agent.action.common.ActionRest;
 import adf.core.agent.develop.DevelopData;
@@ -14,7 +15,6 @@ import hfutinvincible.tool.CalcContext;
 import hfutinvincible.tool.LifeCycle;
 import hfutinvincible.tool.human.HumanPositionTool;
 import hfutinvincible.tool.misc.OptionsTool;
-import hfutinvincible.tool.partition.HungarianAgentAssign;
 import hfutinvincible.tool.path.Path;
 import hfutinvincible.tool.path.SearchPathTool;
 import org.apache.log4j.Logger;
@@ -53,7 +53,13 @@ public class AgentRestTool implements LifeCycle {
             double minPassCost = Double.MAX_VALUE;
             Area myPosArea =humanPositionTool.getMyPositionArea();
             if(myPosArea instanceof Refuge){
-                context.setResultAction(new ActionRest());
+                if (me instanceof AmbulanceTeam && (!me.isBuriednessDefined() || me.getBuriedness() == 0)
+                        && agentInfo.getTime() >= scenarioInfo.getKernelAgentsIgnoreuntil()
+                        && agentInfo.someoneOnBoard() != null) {
+                    context.setResultAction(new ActionUnload());
+                } else {
+                    context.setResultAction(new ActionRest());
+                }
             }else {
                 Collection<StandardEntity> refuges= this.worldInfo.getEntitiesOfType(StandardEntityURN.REFUGE);
                 for (StandardEntity e :refuges) {

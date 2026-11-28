@@ -13,15 +13,14 @@ import com.google.common.collect.Streams;
 import hfutinvincible.Tuple2;
 import hfutinvincible.anno.AgentType;
 import hfutinvincible.anno.Autowired;
-import hfutinvincible.anno.HfutMessage;
 import hfutinvincible.anno.HfutTool;
-import hfutinvincible.common.ReflectUtil;
 import hfutinvincible.message.*;
 import hfutinvincible.tool.*;
 import hfutinvincible.tool.building.BuildingBrokennessTool;
 import hfutinvincible.tool.building.RefugeConditionTool;
 import hfutinvincible.tool.edge.AreaPassableTool;
 import hfutinvincible.tool.human.*;
+import hfutinvincible.tool.misc.OptionsTool;
 import hfutinvincible.tool.partition.Partition;
 import hfutinvincible.tool.partition.StaticPartitionTool;
 import org.apache.log4j.Logger;
@@ -44,13 +43,6 @@ public class MessageManageTool implements LifeCycle {
     @Autowired private AgentInfo agentInfo;
     @Autowired private WorldInfo worldInfo;
     @Autowired private Logger logger;
-
-    /**
-     * 所有消息都放到这个包里，第一次 {@code updateInfo} 时会扫描这个包，
-     * 然后将所有消息类注册到官方的消息管理器。注意每个消息类应该继承
-     * {@link BaseMessage} 并且打上 {@link HfutMessage} 注解。
-     */
-    private static final String MESSAGE_PACKAGE = "hfutinvincible.message";
 
     /** 本周期收到的所有消息 */
     private final List<CommunicationMessage> receivedMessages;
@@ -113,22 +105,7 @@ public class MessageManageTool implements LifeCycle {
         logger.info("---------------------Time" + agentInfo.getTime() + " updateInfo start--------------------");
 
         int time = agentInfo.getTime();
-        if (time == 1) {
-            int index = 12; // 官方已经注册了 12 种消息，我们的消息类型 index 从 12 开始
-            // 扫描出所有消息类
-            List<Class<BaseMessage>> messageClasses;
-            try {
-                messageClasses = ReflectUtil.scanAllClasses(MESSAGE_PACKAGE, c -> c.isAnnotationPresent(HfutMessage.class));
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-            // 向 messageManager 注册我们的所有消息类型
-            for (Class<BaseMessage> messageClass : messageClasses) {
-                messageManager.registerMessageClass(index ++, messageClass);
-            }
-            // 初始化 messageManager
-            this.messageManager = messageManager;
-        }
+        if (time == 1) HFUTMessageBundle.registerTeamMessages(messageManager);
 
         /*// 对所有消息解码
         for (BaseMessage message : getReceivedMessageList()) {
@@ -297,7 +274,7 @@ public class MessageManageTool implements LifeCycle {
      * @see {@link #sendTargetBlockMessageByRadioAndVoice()}
      */
     private void sendNoBuriedOrHurtMessages() {
-        // 消防只发送 noHurtDefinitely，救护只发送 noHurt
+        // 消防报告现场无被埋者，救护报告现场无伤员
         UnavailableType myType = agentInfo.me() instanceof AmbulanceTeam
                 ? UnavailableType.noHurtDefinitely
                 : UnavailableType.noBuried;
@@ -309,8 +286,11 @@ public class MessageManageTool implements LifeCycle {
         for (Tuple2<EntityID, UnavailableType> t : unavailableTargetAndTypes) {
             EntityID targetId = t.e0;
             UnavailableType unavailableType = t.e1;
+            boolean observedThisCycle = unavailableTargetTool.isUnavailableTargetISee(targetId);
+            // Only send new fire observations. Relaying old reports would keep retry timers alive.
+            if (unavailableType == UnavailableType.noBuried && !unavailableTargetTool.observedNoBuriedThisCycle(targetId)) continue;
             // 如果是这个周期我看到的 unavailable target，发 radio message
-            if (unavailableTargetTool.isUnavailableTargetISee(targetId)) {
+            if (observedThisCycle) {
                 UnavailableMessage radioMessage = new UnavailableMessage(true, targetId, unavailableType);
                 messagesToSendByRadio.add(radioMessage);
             }
@@ -325,7 +305,7 @@ public class MessageManageTool implements LifeCycle {
     /**
      * 发送因堵住而无法到达的目标
      */
-    private void sendTargetBlockMessageByRadioAndVoice() {
+    void sendTargetBlockMessageByRadioAndVoice() {
         Human me = (Human) agentInfo.me();
         EntityID meId = agentInfo.getID();
         EntityID mePosId = this.humanPositionTool.getPosition(meId);
@@ -333,22 +313,35 @@ public class MessageManageTool implements LifeCycle {
         if (me instanceof PoliceForce) // 警察不发 TargetBlockMessage
             return;
 
-        int radioCount = params.getInt("targetBlockMessageByRadioNumPerTimestep");
-        int voiceCount = params.getInt("targetBlockMessageByVoiceNumPerTimestep");
-
         Partition<EntityID> myAssignedPartition = staticPartitionTool.getAssignedPartition();
-        for (EntityID blockedTarget : unavailableTargetTool.getAllUnavailableTargets(UnavailableType.block).toList()) {
-            // 如果是我这周期看到的 block target
-            if (--radioCount > 0 && unavailableTargetTool.isUnavailableTargetISee(blockedTarget)) {
-                TargetBlockMessage radioMessage = new TargetBlockMessage(true, meId, mePosId, blockedTarget);
-                messagesToSendByRadio.add(radioMessage);
-            }
-            // 如果是我分区内的 block target
-            if (--voiceCount > 0 && myAssignedPartition.contains(blockedTarget)) {
-                TargetBlockMessage voiceMessage = new TargetBlockMessage(false, meId, mePosId, blockedTarget);
-                messagesToSendByVoice.add(voiceMessage);
-            }
-        }
+        var blockedTargets = unavailableTargetTool.getAllUnavailableTargets(UnavailableType.block)
+                .map(id -> Tuple2.of(id, earliestKnownDeadline(id)))
+                .sorted(Comparator.<Tuple2<EntityID, Integer>>comparingInt(pair -> pair.e1)
+                        .thenComparingInt(pair -> pair.e0.getValue()))
+                .map(pair -> pair.e0)
+                .toList();
+        blockedTargets.stream().filter(unavailableTargetTool::isUnavailableTargetISee)
+                .limit(params.getInt("targetBlockMessageByRadioNumPerTimestep"))
+                .map(target -> new TargetBlockMessage(true, meId, mePosId, target))
+                .forEach(messagesToSendByRadio::add);
+        blockedTargets.stream().filter(myAssignedPartition::contains)
+                .limit(params.getInt("targetBlockMessageByVoiceNumPerTimestep"))
+                .map(target -> new TargetBlockMessage(false, meId, mePosId, target))
+                .forEach(messagesToSendByVoice::add);
+    }
+
+    private int earliestKnownDeadline(EntityID areaId) {
+        return humanPositionTool.getHumanIdsOnArea(areaId).stream()
+                .map(timeToDeadTool::getTimeToDeadNowEstimate)
+                .filter(Objects::nonNull)
+                .filter(remaining -> remaining > 0)
+                .mapToInt(Integer::intValue)
+                .min().orElse(Integer.MAX_VALUE);
+    }
+
+    private int remainingLifeForReport(EntityID humanId) {
+        Integer remaining = timeToDeadTool.getTimeToDeadNowEstimate(humanId);
+        return remaining == null || remaining < 0 ? OptionsTool.KERNEL_TIMESTEPS : remaining;
     }
 
     /**
@@ -364,8 +357,7 @@ public class MessageManageTool implements LifeCycle {
         if (mePos instanceof AmbulanceTeam)
             return;
         if (mePos == null) return;
-        Integer timeToDead = this.timeToDeadTool.getLatestTimeToDead(meId);
-        if (timeToDead == null) return;
+        int timeToDead = remainingLifeForReport(meId);
         Integer buriedness = this.buriednessTool.getBuriedness(meId);
         if (buriedness == null) return;
         StuckType stuckType = this.stuckInfoTool.getStuckType(meId);
@@ -417,8 +409,7 @@ public class MessageManageTool implements LifeCycle {
                     if (cvPosId == null) return;
                     StandardEntity cvPos = worldInfo.getEntity(cvPosId);
                     if (cvPos == null) return;
-                    Integer timeToDead = this.timeToDeadTool.getLatestTimeToDead(cvId);
-                    if (timeToDead == null) return;
+                    int timeToDead = remainingLifeForReport(cvId);
                     Integer buriedness = this.buriednessTool.getBuriedness(cvId);
                     if (buriedness == null) return;
                     StuckType stuckType = this.stuckInfoTool.getStuckType(cvId);
@@ -510,6 +501,9 @@ public class MessageManageTool implements LifeCycle {
                         err = true;
                     }
                     if (!err) {
+                        if (hfutMessage instanceof FireReinforcementMessage reinforcement
+                                && !reinforcement.getSenderID().equals(reinforcement.accepted()
+                                    ? reinforcement.helper() : reinforcement.requester())) continue;
                         this.receivedMessages.add(hfutMessage);
                         this.receivedMessageCache.get(hfutMessage.getClass()).add(hfutMessage);
                         sb.append("Received " + hfutMessage + " // from Radio!!!!");
@@ -518,7 +512,7 @@ public class MessageManageTool implements LifeCycle {
                 }
             } else if (message instanceof StandardMessage) {
                 this.receivedMessages.add(message);
-                this.receivedMessageCache.get(message.getClass()).add(message);
+                this.receivedMessageCache.computeIfAbsent(message.getClass(), type -> new ArrayList<>()).add(message);
                 logger.debug(message);
             } else logger.error("Invalid message " + message);
         }

@@ -19,7 +19,9 @@ import hfutinvincible.tool.comm.MessageManageTool;
 import hfutinvincible.tool.misc.OptionsTool;
 import org.apache.log4j.Logger;
 import rescuecore2.standard.entities.*;
+import rescuecore2.worldmodel.ChangeSet;
 import rescuecore2.worldmodel.EntityID;
+import rescuecore2.worldmodel.properties.IntProperty;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -71,76 +73,53 @@ public class TimeToDeadTool implements LifeCycle {
     @After({"MessageManageTool","HumanPositionTool","StuckInfoTool","UnavailableTargetTool"})
     public void updateInfo(MessageManager messageManager) {
         int time = agentInfo.getTime();
-        // 先从视野更新
-        Set<EntityID> changedEntities = worldInfo.getChanged().getChangedEntities();
+        ChangeSet observations = worldInfo.getChanged();
         timeToDeadChangedCvIdsInSight.clear();
-        changedEntities.stream()
+        observations.getChangedEntities().stream()
                 .map(worldInfo::getEntity)
                 .filter(Human.class::isInstance)
                 .map(Human.class::cast)
-                .forEach(human -> {
-                    int hp = human.isHPDefined() ? human.getHP() : 0;
-                    int damage = human.isDamageDefined() ? human.getDamage() : 0;
-                    // 由于从视野看到的 hp 的 damage 都有误差，因此可能一个人受伤了，但看上去没受伤。
-                    // 因此如果一个 damage 为 0 Civilian 没被卡也没被埋，但是一直呆在原地不动（stayCount 超过阈值），
-                    // 则将其 damage 设为误差限
-                    // TODO 虽然 damage 可能看不到，但是 damage 造成的 hp 下降累计到一定程度是可观测到的
-//                        if (damage == 0
-//                                && human instanceof Civilian
-//                                && !stuckInfoTool.isStuck(human.getID()) // 没被卡
-//                                && (!(human.isBuriednessDefined()) || human.getBuriedness() == 0) // 没被埋
-//                                && humanPositionTool.getStayCount(human.getID()) > params.getInt("hurtStayCountThreshold")) {
-//                            EntityID position = humanPositionTool.getPosition(human.getID());
-//                            unavailableTargetTool.setUnavailableAndWait(
-//                                    position == null ? human.getPosition() : position,
-//                                    UnavailableType.noHurtNotSure,
-//                                    scenarioInfo.getPerceptionLosPrecisionHp() / scenarioInfo.getPerceptionLosPrecisionDamage(),
-//                                    true
-//                            );
-//                            logger.info("damage of civilian: " + human.getID() + "is " + damage + "; hp is: " + hp);
-//                        }
-                    if (damage == 0
-                            && human instanceof Civilian
-                            && !stuckInfoTool.isStuck(human.getID()) // 没被卡
-                            && (!(human.isBuriednessDefined()) || human.getBuriedness() == 0) // 没被埋
-                            && humanPositionTool.getStayCount(human.getID()) > params.getInt("hurtStayCountThreshold")) {
-                        damage = scenarioInfo.getPerceptionLosPrecisionDamage();
-                    }
-//                        int timeToDead = hp == 0
-//                                ? 0
-//                                : (damage == 0
-//                                ? Integer.MAX_VALUE
-//                                : hp / damage + ((hp % damage) != 0 ? 1 : 0));
-////                        timeToDead = Math.min(timeToDead, OptionsTool.KERNEL_TIMESTEPS);
-//                        logger.info("civilian(" + human.getID() + ")'s timeToDead is " + timeToDead);
-//                        updateTimeToDead(human instanceof Civilian, human.getID(), timeToDead, time, InfoSource.WITNESS);
-                    int timeToDead = hp == 0
-                            ? 0
-                            : (damage == 0
-                            ? OptionsTool.KERNEL_TIMESTEPS
-                            : hp / damage + ((hp % damage) != 0 ? 1 : 0));
-                    timeToDead = Math.min(timeToDead, OptionsTool.KERNEL_TIMESTEPS);
-                    updateTimeToDead(human instanceof Civilian, human.getID(), timeToDead, time, InfoSource.WITNESS);
-                });
+                .forEach(human -> observeHealth(human, observations, time));
 
-        // 然后从消息更新
         messageManageTool.getReceivedMessages(AgentConditionMessage.class)
                 .forEach(m -> updateTimeToDead(
-                        false,
                         m.getAgentId(),
                         m.getTimeToDead(),
                         time - 1,
-                        InfoSource.FROM_RADIO
+                        m.isRadio() ? InfoSource.FROM_RADIO : InfoSource.FROM_VOICE
                 ));
 
         messageManageTool.getReceivedMessages(CvConditionMessage.class)
                 .forEach(m -> updateTimeToDead(
-                        true,
                         m.getCvId(),
                         m.getTimeToDead(),
                         time - 1,
-                        InfoSource.FROM_RADIO
+                        m.isRadio() ? InfoSource.FROM_RADIO : InfoSource.FROM_VOICE
                 ));
+    }
+
+    private void observeHealth(Human human, ChangeSet observations, int time) {
+        EntityID id = human.getID();
+        var hpChange = observations.getChangedProperty(id, human.getHPProperty().getURN());
+        if (!(hpChange instanceof IntProperty hp) || !hp.isDefined() || hp.getValue() < 0) return;
+        if (hp.getValue() == 0) {
+            updateTimeToDead(id, 0, time, InfoSource.WITNESS);
+            return;
+        }
+
+        var damageChange = observations.getChangedProperty(id, human.getDamageProperty().getURN());
+        if (!(damageChange instanceof IntProperty observedDamage) || !observedDamage.isDefined()
+                || observedDamage.getValue() < 0) return;
+        int damage = observedDamage.getValue();
+        // The simulator rounds observed damage. Retain the existing estimate for a stationary civilian.
+        if (damage == 0 && human instanceof Civilian && !stuckInfoTool.isStuck(id)
+                && (!human.isBuriednessDefined() || human.getBuriedness() == 0)
+                && humanPositionTool.getStayCount(id) > params.getInt("hurtStayCountThreshold")) {
+            damage = scenarioInfo.getPerceptionLosPrecisionDamage();
+        }
+        int horizon = OptionsTool.KERNEL_TIMESTEPS;
+        int remaining = damage > 0 ? Math.min(horizon, 1 + (hp.getValue() - 1) / damage) : horizon;
+        updateTimeToDead(id, remaining, time, InfoSource.WITNESS);
     }
     /**
      * 查询一个人还可存活时间的最新记录（不是本周期的）
@@ -158,7 +137,7 @@ public class TimeToDeadTool implements LifeCycle {
     /**
      * 查询一个人还可存活时间的最新记录，并估计从本周期起还可存活的时间
      * @param humanId 要查询的人的 EntityId
-     * @return null，不知道；否则为从本周期起还可存活的时间
+     * @return null 表示未知，0 表示观察或消息报告生命值为零，负数表示先前的存活时间估计已经用完
      */
     @Nullable
     public Integer getTimeToDeadNowEstimate(@Nonnull EntityID humanId) {
@@ -166,9 +145,9 @@ public class TimeToDeadTool implements LifeCycle {
         if (record == null)
             return null;
         int timeToDead = record.getTimeToDead();
-        return timeToDead == OptionsTool.KERNEL_TIMESTEPS
-                ? OptionsTool.KERNEL_TIMESTEPS
-                : timeToDead - (agentInfo.getTime() - record.getLastUpdateTime());
+        if (timeToDead == 0 || timeToDead == OptionsTool.KERNEL_TIMESTEPS) return timeToDead;
+        int remaining = timeToDead - Math.max(0, agentInfo.getTime() - record.getLastUpdateTime());
+        return remaining == 0 ? -1 : remaining;
     }
 
     /**
@@ -239,64 +218,49 @@ public class TimeToDeadTool implements LifeCycle {
     }
 
     private void updateTimeToDead(
-            boolean isCivilian,
             @Nonnull EntityID humanId,
             int timeToDead,
             int time,
             @Nonnull InfoSource infoSource
     ) {
-        // 世界模型里没有这个人，不更新
-        Human human = (Human) worldInfo.getEntity(humanId);
-        if (human == null)
-            return;
+        if (!(worldInfo.getEntity(humanId) instanceof Human human)
+                || time < 0 || timeToDead < 0 || timeToDead > OptionsTool.KERNEL_TIMESTEPS) return;
+        // The wire horizon represents both known long survival and missing health information.
+        // A local observation (such as damage=0) can record the horizon with a valid timestamp.
+        if (infoSource.isFromMessage() && timeToDead == OptionsTool.KERNEL_TIMESTEPS) return;
         TimeToDeadRecord record = this.recordMap.get(humanId);
-        // 还没有记录
+        if (record != null && (time < record.getLastUpdateTime()
+                || time == record.getLastUpdateTime() && !preferForSameRound(infoSource, timeToDead, record))) return;
+
+        if (human instanceof Civilian && infoSource == InfoSource.WITNESS
+                && (record == null || record.getTimeToDead() != timeToDead)) {
+            timeToDeadChangedCvIdsInSight.add(humanId);
+        }
+        String previous = logger.isInfoEnabled() ? String.valueOf(record) : null;
         if (record == null) {
             record = new TimeToDeadRecord();
-            record.setLastUpdateTime(time);
-            record.setTimeToDead(timeToDead);
-            record.setInfoSource(infoSource);
-            this.recordMap.put(humanId, record);
-            logger.info("update: humanId=" + human + ", from=" + null + ", to=" + record);
-        } else {
-            // TODO 使用更详细的更新策略
-            // 已经有记录了
-            boolean update = false;
-            if (isCivilian) { // 是 CV，所有信息其实都是自己或别人看到的
-                // 只有新信息更新，才更新
-                if (time > record.getLastUpdateTime())
-                    update = true;
-            } else { // 是 AT、FB、PF 这些智能体
-                // 已有记录是通过消息收到的
-                if (record.getInfoSource() != InfoSource.WITNESS) {
-                    // 新信息也是通过消息收到的，而且更新，则更新
-                    if (infoSource != InfoSource.WITNESS && time > record.getLastUpdateTime())
-                        update = true;
-                        // 否则新信息是看到的，看到的消息需要比消息收到的消息新 5 个周期以上才更新
-                    else if (time - record.getLastUpdateTime() > 5)
-                        update = true;
-                } else { // 已有记录是看到的
-                    // 新信息也是看到的，而且更新，则更新
-                    if (infoSource == InfoSource.WITNESS && time > record.getLastUpdateTime())
-                        update = true;
-                        // 否则是通过消息收到的
-                        // 消息收到的信息只要不滞后于已有记录 5 个周期以上，都更新
-                    else if (time >= record.getLastUpdateTime() || record.getLastUpdateTime() - time <= 5)
-                        update = true;
-                }
-            }
-            if (update) {
-                StringBuilder sb = new StringBuilder();
-                sb.append("update: humanId=" + human + ", from=" + record);
-                if (isCivilian && record.getTimeToDead() != timeToDead && infoSource == InfoSource.WITNESS)
-                    this.timeToDeadChangedCvIdsInSight.add(humanId);
-                record.setTimeToDead(timeToDead);
-                record.setLastUpdateTime(time);
-                record.setInfoSource(infoSource);
-                sb.append(", to=" + record);
-                logger.info(sb);
-            }
+            recordMap.put(humanId, record);
         }
+        record.setTimeToDead(timeToDead);
+        record.setLastUpdateTime(time);
+        record.setInfoSource(infoSource);
+        if (logger.isInfoEnabled()) {
+            logger.info("update: humanId=" + human + ", from=" + previous + ", to=" + record);
+        }
+    }
+
+    private boolean preferForSameRound(InfoSource source, int life, TimeToDeadRecord previous) {
+        int priority = sourcePriority(source);
+        int previousPriority = sourcePriority(previous.getInfoSource());
+        return priority > previousPriority || (priority == previousPriority && life < previous.getTimeToDead());
+    }
+
+    private int sourcePriority(InfoSource source) {
+        return switch (source) {
+            case MY_SELF, WITNESS -> 2;
+            case FROM_RADIO -> 1;
+            case FROM_VOICE -> 0;
+        };
     }
 }
 
